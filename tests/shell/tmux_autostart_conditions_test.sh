@@ -13,7 +13,7 @@ zsh -c "
     local label=\"\$1\"
     shift
 
-    unset TERM_PROGRAM CODEX_SHELL __CFBundleIdentifier VSCODE_IPC_HOOK_CLI CURSOR_TRACE_ID
+    unset TERM_PROGRAM CODEX_SHELL __CFBundleIdentifier VSCODE_IPC_HOOK_CLI CURSOR_TRACE_ID REX_SESSION
     eval \"\$*\"
 
     if ! dotfiles_should_skip_tmux_autostart; then
@@ -26,7 +26,7 @@ zsh -c "
     local label=\"\$1\"
     shift
 
-    unset TERM_PROGRAM CODEX_SHELL __CFBundleIdentifier VSCODE_IPC_HOOK_CLI CURSOR_TRACE_ID
+    unset TERM_PROGRAM CODEX_SHELL __CFBundleIdentifier VSCODE_IPC_HOOK_CLI CURSOR_TRACE_ID REX_SESSION
     eval \"\$*\"
 
     if dotfiles_should_skip_tmux_autostart; then
@@ -35,6 +35,8 @@ zsh -c "
     fi
   }
 
+  assert_skip 'rex session' 'REX_SESSION=test-session'
+  assert_skip 'rex term program' 'TERM_PROGRAM=rex'
   assert_skip 'vscode' 'TERM_PROGRAM=vscode'
   assert_skip 'cursor' 'TERM_PROGRAM=cursor'
   assert_skip 'codex term program' 'TERM_PROGRAM=codex'

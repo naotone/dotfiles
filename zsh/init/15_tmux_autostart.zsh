@@ -1,12 +1,16 @@
 dotfiles_should_skip_tmux_autostart() {
   local term_program="${TERM_PROGRAM-}"
 
+  if [[ -n "${REX_SESSION-}" ]]; then
+    return 0
+  fi
+
   if [[ -n "${VSCODE_IPC_HOOK_CLI-}" || -n "${CURSOR_TRACE_ID-}" ]]; then
     return 0
   fi
 
   case "$term_program" in
-    vscode|cursor|codex|Codex)
+    vscode|cursor|codex|Codex|rex)
       return 0
       ;;
   esac
