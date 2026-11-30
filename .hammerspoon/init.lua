@@ -738,3 +738,7 @@ end
 
 setInternalKeyboardDisabled(false)
 refreshInternalKeyboardMenu()
+
+wifiBacklightWatcher = require("wifi_backlight").start(
+  hs, os.getenv("HOME") .. "/.config/hammerspoon/backlight-ssids"
+)
