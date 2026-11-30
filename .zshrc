@@ -64,3 +64,6 @@ export PATH="$HOME/.local/bin:$PATH"
 
 # Turso
 export PATH="$PATH:/Users/naotone/.turso"
+
+# Added by Devin
+export PATH="/Users/naotone/.codeium/windsurf/bin:$PATH"
