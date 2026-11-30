@@ -1,0 +1,7 @@
+minimumReleaseAgeExclude:
+  - '@raycast/api@2.13.1'
+  - '@vitest/mocker@5.1.1'
+  - '@vitest/spy@5.1.1'
+  - vitest@5.1.1
+allowBuilds:
+  esbuild@0.28.2: true

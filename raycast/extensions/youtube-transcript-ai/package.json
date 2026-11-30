@@ -1,0 +1,58 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "youtube-transcript-ai",
+  "title": "YouTube Transcript AI",
+  "description": "Prepare the current Safari YouTube transcript for summary and translation in Raycast AI Chat.",
+  "icon": "icon.png",
+  "author": "naotone",
+  "platforms": ["macOS"],
+  "categories": ["Productivity"],
+  "license": "UNLICENSED",
+  "private": true,
+  "commands": [
+    {
+      "name": "summarize",
+      "title": "Summarize YouTube Transcript",
+      "description": "Prepare and copy a prompt for summarizing and translating the current YouTube transcript in Raycast AI Chat.",
+      "mode": "view",
+      "preferences": [
+        {
+          "name": "outputLanguage",
+          "title": "Output Language",
+          "description": "The language of both the summary and the full translation.",
+          "type": "dropdown",
+          "required": true,
+          "default": "Japanese",
+          "data": [
+            { "title": "日本語", "value": "Japanese" },
+            { "title": "English", "value": "English" },
+            { "title": "简体中文", "value": "Simplified Chinese" },
+            { "title": "繁體中文", "value": "Traditional Chinese" },
+            { "title": "한국어", "value": "Korean" },
+            { "title": "Español", "value": "Spanish" },
+            { "title": "Français", "value": "French" },
+            { "title": "Deutsch", "value": "German" },
+            { "title": "Italiano", "value": "Italian" },
+            { "title": "Português", "value": "Portuguese" }
+          ]
+        }
+      ]
+    }
+  ],
+  "scripts": {
+    "build": "ray build -e dist --output dist",
+    "dev": "ray develop",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@raycast/api": "2.13.1",
+    "react": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
+    "typescript": "6.0.3",
+    "vitest": "5.1.1"
+  },
+  "packageManager": "pnpm@12.21.0"
+}
