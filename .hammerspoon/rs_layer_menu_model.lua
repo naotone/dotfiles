@@ -7,7 +7,7 @@ function M.items(state, callbacks)
   state = state or {}
   callbacks = callbacks or {}
 
-  return {
+  local items = {
     {
       title = "Internal Keyboard Block",
       checked = state.internalKeyboardDisabled and true or false,
@@ -62,6 +62,10 @@ function M.items(state, callbacks)
       },
     },
   }
+  if state.spaceSwitchSpeedItems then
+    table.insert(items, 3, {title = "Space Switch Speed", menu = state.spaceSwitchSpeedItems})
+  end
+  return items
 end
 
 return M

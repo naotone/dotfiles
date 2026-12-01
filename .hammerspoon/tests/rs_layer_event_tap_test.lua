@@ -19,11 +19,15 @@ local function copy(input)
   return result
 end
 
-local function newRuntime(appName)
+local function newRuntime(appName, settings)
+  settings = settings or {}
   local runtime = {timers = {}, posts = {}, moves = {}, logs = {}, now = 1, appName = appName or "Editor"}
   local types = {keyDown = 10, keyUp = 11, flagsChanged = 12, otherMouseDown = 25}
   local properties = {keyboardEventAutorepeat = 8, keyboardEventKeyboardType = 10, eventSourceUserData = 42}
-  local keycodes = {[0] = "a", [1] = "s", [2] = "d", [4] = "h", [38] = "j", [40] = "k", [37] = "l", [49] = "space"}
+  local keycodes = {
+    [0] = "a", [1] = "s", [2] = "d", [4] = "h", [38] = "j", [40] = "k", [37] = "l", [49] = "space",
+    [123] = "left", [124] = "right",
+  }
   local methods = {}
   function methods:getType() return self.type end
   function methods:getKeyCode() return self.keyCode end
@@ -54,6 +58,11 @@ local function newRuntime(appName)
   local app = {name = function() return runtime.appName end, bundleID = function() return "test.editor" end}
   local hs = {
     keycodes = {map = keycodes},
+    host = {operatingSystemVersion = function() return {major = 27} end},
+    execute = function(command)
+      assert(command:find("hw.tbfrequency", 1, true))
+      return "24000000\n", true
+    end,
     console = {printStyledtext = function(message) table.insert(runtime.logs, message) end},
     application = {frontmostApplication = function() return app end},
     timer = {
@@ -66,7 +75,14 @@ local function newRuntime(appName)
         return timer
       end,
     },
-    menubar = {new = function() return {setTitle = function() end, setMenu = function() end} end},
+    menubar = {new = function() return {
+      setTitle = function() end,
+      setMenu = function(_, items) runtime.menuItems = items end,
+    } end},
+    settings = {
+      get = function(key) return settings[key] end,
+      set = function(key, value) settings[key] = value end,
+    },
     spaces = {
       focusedSpace = function() return 102 end,
       spaceDisplay = function() return "display" end,
@@ -80,6 +96,7 @@ local function newRuntime(appName)
   }
   local keyboardTapCount = 0
   hs.eventtap = {
+    checkMouseButtons = function() return {} end,
     event = {
       types = types, properties = properties,
       newKeyEvent = function(modifiers, key, down)
@@ -104,7 +121,13 @@ local function newRuntime(appName)
       hs.eventtap.event.newKeyEvent(modifiers, key, false):post()
     end,
   }
-  local env = setmetatable({hs = hs}, {__index = _G})
+  local env = setmetatable({
+    hs = hs,
+    os = setmetatable({getenv = function(key)
+      if key == "HOME" then return "/dev/null" end
+      return os.getenv(key)
+    end}, {__index = os}),
+  }, {__index = _G})
   assert(loadfile(hsDir .. "/init.lua", "t", env))()
   runtime.env = env
   runtime.properties = properties
@@ -230,6 +253,53 @@ local function testOrdinaryRepeatsStopUntilNavIsRepressed()
   assertEqual(#fresh, 2, "fresh nav press should work after bounce")
 end
 
+local function testPhysicalControlArrowUsesSpaceSwitch()
+  local runtime = newRuntime()
+  local swallowed, events = runtime.send(runtime.event("keyDown", 124, 170, {ctrl = true, fn = true}))
+  assertEqual(swallowed, true, "physical Control+Right should be handled")
+  assertEqual(#events, 0, "physical Control+Right should not emit SD Arrow events")
+  assertEqual(#runtime.timers, 1, "a physical shortcut should defer its switch")
+  local released = runtime.send(runtime.event("keyUp", 124, 180))
+  assertEqual(released, true, "the captured arrow's key up should be handled")
+  local shifted = runtime.send(runtime.event("keyDown", 124, 190, {ctrl = true, shift = true}))
+  assertEqual(shifted, false, "other Control+Right shortcuts should pass through")
+end
+
+local function testPhysicalControlArrowFlushesPendingCharacterAndSwitches()
+  local runtime = newRuntime()
+  runtime.send(runtime.event("keyDown", 1, 10))
+  runtime.send(runtime.event("flagsChanged", 59, 15, {ctrl = true}))
+  local swallowed, events = runtime.send(runtime.event("keyDown", 124, 20, {ctrl = true, fn = true}))
+
+  assertEqual(swallowed, true, "the original Control+Right should be consumed")
+  assertEqual(#runtime.timers, 1, "flushing the pending character should still schedule the switch")
+  assertEqual(#events, 2, "only the pending character should be replayed")
+  assertEqual(events[1].keyCode, 1, "keep the pending S key down")
+  assertEqual(events[1].type, runtime.types.keyDown, "the pending S key down should come first")
+  assertEqual(events[2].keyCode, 1, "keep the pending S key up")
+  assertEqual(events[2].type, runtime.types.keyUp, "the pending S key up should come second")
+  assertEqual(runtime.send(runtime.event("keyUp", 124, 25)), true, "the captured arrow release should be consumed")
+  local _, released = runtime.send(runtime.event("keyUp", 1, 30))
+  assertEqual(#released, 0, "the pending S should be emitted only once")
+end
+
+local function testSpaceSwitchSpeedCanBeSelectedFromKeyboardMenu()
+  local function speedMenu(runtime)
+    for _, item in ipairs(runtime.menuItems) do
+      if item.title == "Space Switch Speed" then return item.menu end
+    end
+    error("Space Switch Speed is missing")
+  end
+
+  local settings = {}
+  local runtime = newRuntime(nil, settings)
+  local menu = speedMenu(runtime)
+  assertEqual(menu[1].checked, true, "Instant should be selected by default")
+  menu[3].fn()
+  assertEqual(speedMenu(runtime)[3].checked, true, "the menu should show the new selection")
+  assertEqual(speedMenu(newRuntime(nil, settings))[3].checked, true, "the selection should survive reload")
+end
+
 local function testOutputFailureLeavesMonitoringEnabled()
   local runtime = newRuntime()
   runtime.activate()
@@ -267,6 +337,9 @@ local tests = {
   testPendingCharactersPrecedeOriginalExactlyOnce,
   testBlockedShortcutIsNotReplayedWithPendingText,
   testSpaceSwitchOccursOncePerPressAfterCallback,
+  testPhysicalControlArrowUsesSpaceSwitch,
+  testPhysicalControlArrowFlushesPendingCharacterAndSwitches,
+  testSpaceSwitchSpeedCanBeSelectedFromKeyboardMenu,
   testOrdinaryRepeatsStopUntilNavIsRepressed,
   testOutputFailureLeavesMonitoringEnabled,
   testDeferredSpaceFailureDoesNotReplayInput,

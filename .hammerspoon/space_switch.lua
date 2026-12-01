@@ -1,0 +1,282 @@
+local gesture = require("space_switch_gesture")
+local missionControl = require("space_switch_mission_control")
+local switchSettings = require("space_switch_settings")
+local trackpad = require("space_switch_trackpad")
+local apps = require("space_switch_apps")
+
+local M = {}
+local CHECK_INTERVAL = 0.05
+local SETTLE_NS = 150 * 1000000
+local TIMEOUT_NS = 1000 * 1000000
+local DIRECTION_OFFSET = {left = -1, right = 1}
+local SWIPE_SPACE_TYPES = {user = true, fullscreen = true}
+
+local function requestOnDisplay(spaces, display, source, direction, target)
+  local order = display and spaces.spacesForScreen(display)
+  local sourceIndex, targetIndex
+  for index, id in ipairs(order or {}) do
+    if id == source then sourceIndex = index end
+    if id == target then targetIndex = index end
+  end
+  if not sourceIndex then return nil end
+  if direction then
+    targetIndex = sourceIndex + DIRECTION_OFFSET[direction]
+  elseif target and (not targetIndex or targetIndex == sourceIndex) then
+    return nil
+  elseif targetIndex and math.abs(targetIndex - sourceIndex) == 1 then
+    direction = targetIndex > sourceIndex and "right" or "left"
+  end
+  return {
+    source = source, sourceIndex = sourceIndex, display = display, spaceCount = #order,
+    target = order[targetIndex], targetIndex = targetIndex, direction = direction,
+  }
+end
+
+local function focusedRequest(spaces, direction)
+  local source = spaces.focusedSpace()
+  local display = source and source > 0 and spaces.spaceDisplay(source)
+  return requestOnDisplay(spaces, display, source, direction)
+end
+
+local function activeSpace(spaces, display)
+  local ok, space = pcall(spaces.activeSpaceOnScreen, display)
+  if ok and type(space) == "number" and space > 0 then return space end
+end
+
+local function stillAtSource(spaces, request)
+  local active = activeSpace(spaces, request.display)
+  if not active then return false, "active Space unavailable" end
+  if active ~= request.source then return false, "active Space changed" end
+  local order = spaces.spacesForScreen(request.display)
+  if not order or #order ~= request.spaceCount or order[request.sourceIndex] ~= request.source
+      or order[request.targetIndex] ~= request.target then return false, "Space layout changed or is unavailable" end
+  return true
+end
+
+local function pointerIsOnSource(hs, request)
+  local pointerScreen = hs.mouse.getCurrentScreen()
+  return pointerScreen and hs.spaces.activeSpaceOnScreen(pointerScreen) == request.source
+end
+
+local function prepareGesture(hs, request, motion, machFrequency)
+  if not request.direction then return nil, "the target Space is not adjacent" end
+  if not pointerIsOnSource(hs, request) then return nil, "the pointer is on a different display" end
+  if missionControl.isShowing(hs) ~= false then return nil, "Mission Control is open or its state is unavailable" end
+  local sourceType = hs.spaces.spaceType(request.source)
+  local targetType = hs.spaces.spaceType(request.target)
+  if not SWIPE_SPACE_TYPES[sourceType] or not SWIPE_SPACE_TYPES[targetType] then return nil, "unsupported Space type" end
+  -- App requests verify their destination window before posting.
+  if targetType == "user" and not request.app then
+    local windows = hs.spaces.windowsForSpace(request.target, false)
+    if not windows or #windows == 0 then return nil, "no known windows on the target Space" end
+  end
+
+  local naturalScrolling = hs.settings.get("com.apple.swipescrolldirection")
+  if naturalScrolling ~= nil and type(naturalScrolling) ~= "boolean" then return nil, "invalid scrolling preference" end
+  local events = gesture.build(
+    hs.eventtap.event, request.direction, naturalScrolling ~= false, hs.timer.absoluteTime, motion, machFrequency
+  )
+  if not events then return nil, "could not build the synthetic swipe" end
+  return events
+end
+
+function M.new(hs)
+  if hs.host.operatingSystemVersion().major ~= 27 then return nil end
+
+  local output, success = hs.execute("/usr/sbin/sysctl -n hw.tbfrequency 2>/dev/null")
+  local machFrequency = success and math.tointeger(tonumber(output)) or nil
+  if machFrequency and machFrequency <= 0 then machFrequency = nil end
+
+  local captured = {}
+  local pending
+  local queuedDirection
+  local motion, speedMenuItems = switchSettings.new(hs)
+  local switch
+  local observeAppShortcut
+
+  local function enqueue(request)
+    pending = request
+    hs.timer.doAfter(0, function() switch(request) end)
+  end
+
+  local function start(direction, previous)
+    local ok, request = pcall(focusedRequest, hs.spaces, direction)
+    if not ok or not request then return false end
+    if previous and (request.display ~= previous.display or request.source ~= previous.target) then return false end
+    if request.target then enqueue(request) end
+    return true
+  end
+
+  local function isCurrent(request, requireFocus)
+    if pending ~= request then return false, "request changed" end
+    local ok, current, reason = pcall(function()
+      if request.app then
+        local relevant, cause = request.app.isRelevant(requireFocus)
+        if not relevant then return false, cause end
+      elseif requireFocus and hs.spaces.focusedSpace() ~= request.source then
+        return false, "focused Space changed"
+      end
+      return stillAtSource(hs.spaces, request)
+    end)
+    if not ok then return false, tostring(current) end
+    return current, reason
+  end
+
+  local function finish(request, result, reason)
+    if pending ~= request then return end
+    local direction = queuedDirection
+    pending, queuedDirection = nil, nil
+    if request.app then
+      request.app.report(result, reason)
+    elseif reason then
+      hs.printf("Space switch: %s", tostring(reason))
+    end
+    if result ~= "arrived" then return end
+    if direction then start(direction, request)
+    elseif request.app then pcall(request.app.onArrival) end
+  end
+
+  local function waitForTarget(request, onTimeout)
+    local deadline = hs.timer.absoluteTime() + TIMEOUT_NS
+    local firstSeen
+    local function check()
+      if pending ~= request then return end
+      local now = hs.timer.absoluteTime()
+      local active = activeSpace(hs.spaces, request.display)
+      if active == request.target then
+        firstSeen = firstSeen or now
+      else
+        firstSeen = nil
+        if active and active ~= request.source then return finish(request, "cancelled", "active Space changed") end
+      end
+      local settled = firstSeen and now - firstSeen >= SETTLE_NS
+      -- A settled move can release queued input after app selection changes.
+      if settled then return finish(request, "arrived") end
+      if not firstSeen and now >= deadline then
+        if request.app and not request.app.isSelected() then
+          return finish(request, "cancelled", "app selection changed")
+        end
+        if not active then return finish(request, "cancelled", "active Space unavailable") end
+        if onTimeout then return onTimeout() end
+        return finish(request, "failed", "Space did not settle")
+      end
+      hs.timer.doAfter(CHECK_INTERVAL, check)
+    end
+    hs.timer.doAfter(CHECK_INTERVAL, check)
+  end
+
+  local function fallback(request, reason)
+    local current, cause = isCurrent(request, true)
+    if not current then
+      if activeSpace(hs.spaces, request.display) == request.target then return waitForTarget(request) end
+      return finish(request, "cancelled", cause)
+    end
+    request.route, request.fallbackReason = "mission_control", reason
+    if request.swipeStartedAt then request.swipeFinishedAt = hs.timer.absoluteTime() end
+    if not request.app then hs.printf("Space switch: Mission Control fallback (%s)", reason) end
+    local cancelledBecause
+    local ok, err = pcall(missionControl.select, hs, request, function()
+      local valid, reason = isCurrent(request)
+      if not valid then cancelledBecause = reason end
+      return valid
+    end, function(pressed, failure)
+      if pressed then return waitForTarget(request) end
+      if activeSpace(hs.spaces, request.display) == request.target then
+        request.route = request.swipeStartedAt and "swipe" or nil
+        request.swipeFinishedAt = nil
+        return waitForTarget(request)
+      end
+      if failure then return finish(request, "failed", tostring(failure)) end
+      finish(request, "cancelled", cancelledBecause or "Mission Control closed")
+    end)
+    if not ok then finish(request, "failed", tostring(err)) end
+  end
+
+  switch = function(request)
+    local current, cause = isCurrent(request, true)
+    if not current then return finish(request, "cancelled", cause) end
+    local built, events, reason = pcall(prepareGesture, hs, request, motion, machFrequency)
+    if not built or not events then
+      return fallback(request, built and reason or tostring(events))
+    end
+    if request.app then
+      current, cause = isCurrent(request, true)
+      if not current then return finish(request, "cancelled", cause) end
+    end
+    local pointerKnown, onSource = pcall(pointerIsOnSource, hs, request)
+    if not pointerKnown or not onSource then
+      return fallback(request, pointerKnown and "the pointer moved to a different display" or tostring(onSource))
+    end
+
+    request.route, request.swipeStartedAt = "swipe", hs.timer.absoluteTime()
+    for _, event in ipairs(events) do
+      local posted, err = pcall(event.post, event)
+      if not posted then request.postError = request.postError or tostring(err) end
+    end
+    if request.postError and not request.app then hs.printf("Space switch: %s", request.postError) end
+    waitForTarget(request, function()
+      -- Use the absolute destination so a late swipe cannot advance twice.
+      fallback(request, "synthetic swipe did not reach the target")
+    end)
+  end
+
+  local function requestDirection(direction)
+    if pending then
+      queuedDirection = direction
+      return true
+    end
+    return start(direction)
+  end
+
+  local function handleShortcut(eventType, key, flags, repeated)
+    observeAppShortcut(eventType, key, flags)
+    if not DIRECTION_OFFSET[key] then return false end
+    if eventType == "keyUp" then
+      local wasCaptured = captured[key]
+      captured[key] = nil
+      return wasCaptured == true
+    end
+    if eventType ~= "keyDown" then return false end
+    if repeated then return captured[key] == true end
+    captured[key] = nil
+    if not flags.ctrl or flags.cmd or flags.alt or flags.shift then return false end
+    if next(hs.eventtap.checkMouseButtons()) then return false end
+
+    if not requestDirection(key) then return false end
+    captured[key] = true
+    return true
+  end
+
+  local trackpadItem = trackpad.new(hs, function()
+    local ok, canCapture = pcall(function()
+      return focusedRequest(hs.spaces) ~= nil and missionControl.isShowing(hs) == false
+    end)
+    return ok and canCapture == true
+  end, requestDirection)
+
+  local appItem
+  appItem, observeAppShortcut = apps.new(hs, function() return pending ~= nil end, function(target, app)
+    if pending then return app.report("skipped", "another Space switch is in progress") end
+    local ok, request, reason = pcall(function()
+      local spaces = hs.spaces
+      local display = spaces.spaceDisplay(target)
+      local source = display and activeSpace(spaces, display)
+      if source == target then return nil, "already visible" end
+      return requestOnDisplay(spaces, display, source, nil, target)
+    end)
+    if not ok then return app.report("failed", tostring(request)) end
+    if not request then return app.report("skipped", reason or "source or destination Space unavailable") end
+    request.app = app
+    enqueue(request)
+    return request
+  end)
+
+  return handleShortcut, function(refreshMenu)
+    local items = speedMenuItems(refreshMenu)
+    items[#items + 1] = trackpadItem(refreshMenu)
+    items[#items + 1] = appItem(refreshMenu)
+    return items
+  end
+end
+
+return M

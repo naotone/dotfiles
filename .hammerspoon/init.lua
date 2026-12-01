@@ -6,6 +6,7 @@ local rsKeyResolver = require("rs_key_resolver")
 local rsLayerMenuModel = require("rs_layer_menu_model")
 local rsLayerActionRouter = require("rs_layer_action_router")
 local rsLayerEventAdapter = require("rs_layer_event_adapter")
+local handleSpaceShortcut, spaceSwitchSpeedItems = require("space_switch").new(hs)
 
 local simpleCmd = false
 local leftSet = false
@@ -522,7 +523,7 @@ keyTap = hs.eventtap.new({
     end
   end
 
-  local blocked = false
+  local suppressOriginal = false
   if not layerResult.swallow and eventType == hs.eventtap.event.types.keyDown then
     local shortcuts = disableShortcuts[appName]
     if shortcuts and keyString then
@@ -538,18 +539,22 @@ keyTap = hs.eventtap.new({
         if modsMatch and keyString == shortcut.key and countActiveModifiers(flags) == #shortcut.mods then
           hs.console.printStyledtext(string.format("Blocked shortcut: %s+%s in %s",
             table.concat(shortcut.mods, "+"), shortcut.key, appName))
-          blocked = true
+          suppressOriginal = true
           break
         end
       end
     end
   end
 
-  local ok, swallow, events = pcall(rsEventAdapter.dispatch, event, layerResult, blocked)
+  if handleSpaceShortcut and not (layerResult.swallow or suppressOriginal) then
+    suppressOriginal = handleSpaceShortcut(eventTypeName, fallbackKeyString, flags, isAutoRepeat)
+  end
+
+  local ok, swallow, events = pcall(rsEventAdapter.dispatch, event, layerResult, suppressOriginal)
   if not ok then
     hs.console.printStyledtext("RS layer emit error: " .. tostring(swallow))
     rsLayerLogic.reset(rsLayerState)
-    return layerResult.swallow or blocked
+    return layerResult.swallow or suppressOriginal
   end
   return swallow, events
 end)
@@ -674,6 +679,7 @@ local function refreshInternalKeyboardMenu()
     rsLayerDebugEnabled = rsLayerDebugEnabled,
     debugKeyDownEnabled = debugKeyDownEnabled,
     internalKeyboardDebugEnabled = internalKeyboardDebugEnabled,
+    spaceSwitchSpeedItems = spaceSwitchSpeedItems and spaceSwitchSpeedItems(refreshInternalKeyboardMenu),
   }, {
     toggleInternalKeyboardBlock = function()
       setInternalKeyboardDisabled(not internalKeyboardDisabled)
