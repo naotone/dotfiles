@@ -17,6 +17,7 @@ local function newRuntime(version, minor)
     clock = 0, timers = {}, toggles = 0, logs = {}, decodeCount = 0,
     otherFocus = 12, appSettings = {}, tasks = {}, restarts = 0, writes = {}, windowSpaces = {},
     windowOwners = {}, pointerWarps = {},
+    symbolicHotkeys = {},
     preferences = { ["-g"] = {}, ["com.apple.dock"] = {} },
   }
   local screen = {
@@ -153,7 +154,14 @@ local function newRuntime(version, minor)
       return task
     end},
     json = {decode = function(value) return value end},
-    plist = {readString = function(value) return runtime.preferences[value] end},
+    plist = {
+      read = function(path)
+        assert(path == "~/Library/Preferences/com.apple.symbolichotkeys.plist")
+        if runtime.unreadableHotkeys then return nil end
+        return {AppleSymbolicHotKeys = runtime.symbolicHotkeys}
+      end,
+      readString = function(value) return runtime.preferences[value] end,
+    },
     execute = function(command)
       if command:find("hw.tbfrequency", 1, true) then
         if runtime.noMachFrequency then return "", false end
@@ -1282,6 +1290,41 @@ do
   assert(runtime.press())
   runtime.drain()
   assert(runtime.pressed[1] == 23 and not runtime.open and #runtime.posts == 0)
+end
+
+do
+  local runtime = newRuntime(26, 7)
+  local function expectPassthrough(key)
+    assert(not runtime.press(key))
+    assert(not runtime.handle("keyDown", key, {ctrl = true}, true))
+    assert(not runtime.handle("keyUp", key, {}, false))
+    assert(#runtime.timers == 0 and #runtime.posts == 0)
+  end
+
+  runtime.symbolicHotkeys["79"] = {enabled = false}
+  runtime.symbolicHotkeys["81"] = {enabled = true, value = {parameters = {65535, 123, 0x40000}}}
+  expectPassthrough("left")
+  expectPassthrough("right")
+  assert(findItem(runtime.speedItems(function() end), "Instant").checked)
+
+  runtime.symbolicHotkeys["81"] = {enabled = true, value = {parameters = {65535, 124, 0xc0000}}}
+  expectPassthrough("right")
+
+  runtime.symbolicHotkeys["81"] = {enabled = true, value = {parameters = {65535, 124, 0x840000}}}
+  runtime.unreadableHotkeys = true
+  expectPassthrough("right")
+  runtime.unreadableHotkeys = false
+  runtime.order = {22}
+  expectPassthrough("right")
+  runtime.order = {21, 22}
+  expectPassthrough("right")
+
+  runtime.order = {21, 22, 23}
+  assert(runtime.press("right"))
+  runtime.symbolicHotkeys["81"].enabled = false
+  assert(runtime.handle("keyUp", "right", {}, false), "match the consumed key down even after settings change")
+  runtime.step()
+  assert(#runtime.posts == 3)
 end
 
 do

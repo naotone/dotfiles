@@ -11,6 +11,34 @@ local SETTLE_NS = 150 * 1000000
 local TIMEOUT_NS = 1000 * 1000000
 local DIRECTION_OFFSET = {left = -1, right = 1}
 local SWIPE_SPACE_TYPES = {user = true, fullscreen = true}
+local SYMBOLIC_HOTKEYS_PATH = "~/Library/Preferences/com.apple.symbolichotkeys.plist"
+local SPACE_HOTKEYS = {
+  left = {id = "79", keyCode = 123},
+  right = {id = "81", keyCode = 124},
+}
+local CONTROL_MODIFIER, FUNCTION_MODIFIER = 1 << 18, 1 << 23
+
+local function usesDefaultSpaceShortcut(hs, direction)
+  local preferences = hs.plist.read(SYMBOLIC_HOTKEYS_PATH)
+  if type(preferences) ~= "table" then return false end
+  local hotkeys = preferences.AppleSymbolicHotKeys
+  if hotkeys == nil then return true end
+  if type(hotkeys) ~= "table" then return false end
+
+  local binding = SPACE_HOTKEYS[direction]
+  local shortcut = hotkeys[binding.id]
+  if shortcut == nil then return true end
+  if type(shortcut) ~= "table" then return false end
+  local enabled = shortcut.enabled
+  if enabled ~= nil and enabled ~= true and enabled ~= 1 then return false end
+  if shortcut.value == nil then return true end
+
+  local parameters = type(shortcut.value) == "table" and shortcut.value.parameters
+  if type(parameters) ~= "table" or parameters[2] ~= binding.keyCode then return false end
+  -- System Settings can store the function-key flag on arrow shortcuts.
+  local modifiers = parameters[3]
+  return modifiers == CONTROL_MODIFIER or modifiers == (CONTROL_MODIFIER | FUNCTION_MODIFIER)
+end
 
 local function requestOnDisplay(spaces, display, source, direction, target)
   local order = display and spaces.spacesForScreen(display)
@@ -152,11 +180,12 @@ function M.new(hs)
     hs.timer.doAfter(0, function() switch(request) end)
   end
 
-  local function start(direction, previous)
+  local function start(direction, previous, requireTarget)
     local ok, request = pcall(focusedRequest, hs.spaces, direction)
     if not ok or not request then return false end
     if previous and (request.display ~= previous.display or request.source ~= previous.target) then return false end
-    if request.target then enqueue(request) end
+    if not request.target then return not requireTarget end
+    enqueue(request)
     return true
   end
 
@@ -281,12 +310,12 @@ function M.new(hs)
     end)
   end
 
-  local function requestDirection(direction)
+  local function requestDirection(direction, requireTarget)
     if pending then
       queuedDirection = direction
       return true
     end
-    return start(direction)
+    return start(direction, nil, requireTarget)
   end
 
   local function handleShortcut(eventType, key, flags, repeated)
@@ -302,8 +331,9 @@ function M.new(hs)
     captured[key] = nil
     if not flags.ctrl or flags.cmd or flags.alt or flags.shift then return false end
     if next(hs.eventtap.checkMouseButtons()) then return false end
+    if legacySwipe and not usesDefaultSpaceShortcut(hs, key) then return false end
 
-    if not requestDirection(key) then return false end
+    if not requestDirection(key, legacySwipe) then return false end
     captured[key] = true
     return true
   end
