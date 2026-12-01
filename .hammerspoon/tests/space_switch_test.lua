@@ -43,6 +43,12 @@ local function newRuntime(version)
       function button:performAction(action)
         assert(action == "AXPress")
         table.insert(runtime.pressed, id)
+        if runtime.rejectPressAt == #runtime.pressed then
+          runtime.managerReadErrors = runtime.readErrorsAfterRejection
+          if runtime.loseControlsOnRejection then runtime.partialTree = true end
+          if runtime.dismissOnRejection then runtime.open, runtime.staleDockStub = false, true end
+          return nil, "Space selection rejected"
+        end
         if runtime.ignoredPresses and #runtime.pressed <= runtime.ignoredPresses then return self end
         if runtime.pressRequiresPointer and display ~= pointerScreen() then return self end
         if display == otherScreen then runtime.otherFocus = id else runtime.focus = id end
@@ -65,9 +71,15 @@ local function newRuntime(version)
     return dockShowsOverview() and {node("mc")} or {}
   end
   local windowManager = {}
+  function windowManager:pid() return 110 end
   function windowManager:attributeValue(key)
     assert(key == "AXChildren")
-    if not runtime.open and runtime.noClosedManagerChildren then return nil, "AXErrorNoValue" end
+    if (runtime.managerReadErrors or 0) > 0 then
+      runtime.managerReadErrors = runtime.managerReadErrors - 1
+      if runtime.childReadError then return {{attributeValue = function() return nil, "Messaging failure" end}} end
+      return nil, "Messaging failure"
+    end
+    if not runtime.open and runtime.noClosedManagerChildren then return nil, runtime.closedManagerError end
     if not runtime.open or runtime.partialTree then return {} end
     return {
       makeDisplay(otherScreen, {12, 13, 14}),
@@ -238,6 +250,7 @@ local function newRuntime(version)
       toggleMissionControl = function()
         runtime.toggles = runtime.toggles + 1
         runtime.open = not runtime.open
+        if runtime.open then runtime.openedOn = pointerScreen():id() end
       end,
     },
     geometry = {inside = function(point, frame)
@@ -268,7 +281,15 @@ local function newRuntime(version)
         return {}
       end,
     },
-    window = {get = function(id)
+    window = {list = function(allWindows)
+      assert(allWindows)
+      if runtime.windowListUnavailable then return nil end
+      local windows = {{kCGWindowOwnerPID = 120, kCGWindowLayer = 19}, {kCGWindowOwnerPID = 110, kCGWindowLayer = 0}}
+      if runtime.open and not runtime.backdropDelayed then
+        windows[#windows + 1] = {kCGWindowOwnerPID = 110, kCGWindowLayer = 19}
+      end
+      return windows
+    end, get = function(id)
       return {
         application = function() return runtime.windowOwners[id] end,
         focus = function() runtime.focusedWindow = id end,
@@ -336,6 +357,11 @@ local function newRuntime(version)
   end
   function runtime.drain()
     runtime.runUntil(function() return #runtime.timers == 0 end)
+  end
+  function runtime.advance(delay)
+    local elapsed = false
+    api.timer.doAfter(delay, function() elapsed = true end)
+    runtime.runUntil(function() return elapsed end)
   end
   return runtime
 end
@@ -428,12 +454,13 @@ do
   assert(#runtime.posts == 0 and #runtime.pressed == 1 and runtime.otherFocus == 14,
     "select a nonadjacent app Space on the second display")
   assert(runtime.focus == 22 and runtime.focusedWindow == 77 and not runtime.open)
-  assert(#runtime.pointerWarps == 2 and runtime.pointer == 22)
+  assert(runtime.openedOn == 99 and runtime.pointer == 22)
 end
 
-do
+for _, readError in ipairs({false, true}) do
   local runtime = newAppSwitch()
   runtime.windowSpaces[77], runtime.noClosedManagerChildren = {14}, true
+  if readError then runtime.closedManagerError = "Messaging failure" end
   runtime.tasks[1].callback(0, {77})
   runtime.drain()
   assert(runtime.otherFocus == 14 and runtime.focusedWindow == 77 and runtime.toggles == 1 and not runtime.open,
@@ -461,27 +488,140 @@ do
   assert(runtime.pointer == 22)
 end
 
-do
-  local runtime = newAppSwitch()
-  runtime.windowSpaces[77] = {14}
-  runtime.open, runtime.partialTree, runtime.keepOverview = true, true, true
-  runtime.tasks[1].callback(0, {77})
-  runtime.step()
-  runtime.partialTree = false
-  runtime.drain()
-  assert(runtime.open and runtime.toggles == 0 and runtime.otherFocus == 14 and runtime.focusedWindow == 77,
-    "use an overview that is already opening without taking ownership")
+for _, target in ipairs({13, 14}) do
+  for _, noWindows in ipairs({false, true}) do
+    local runtime = newAppSwitch()
+    runtime.windowSpaces[77], runtime.windowListUnavailable = {target}, noWindows
+    runtime.open, runtime.partialTree, runtime.keepOverview = true, true, true
+    runtime.tasks[1].callback(0, {77})
+    runtime.advance(0.40)
+    assert(runtime.open and runtime.toggles == 0 and #runtime.posts == 0,
+      "do not toggle or swipe an opening overview while its controls are late")
+    runtime.partialTree = false
+    runtime.drain()
+    assert(runtime.open and runtime.toggles == 0 and runtime.otherFocus == target and runtime.focusedWindow == 77,
+      "use the user's overview when the remote display appears")
+  end
 end
 
 do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {14}
+  runtime.open, runtime.partialTree, runtime.missingDockStub = true, true, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.advance(0.40)
+  assert(runtime.open and runtime.toggles == 0, "check the visible overview before opening when both AX markers are absent")
+  runtime.partialTree = false
+  runtime.drain()
+  assert(runtime.otherFocus == 14 and runtime.focusedWindow == 77 and runtime.toggles == 0)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {14}
+  runtime.open, runtime.partialTree, runtime.backdropDelayed = true, true, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.advance(0.40)
+  assert(runtime.open and runtime.toggles == 0, "wait when Dock reports an overview before its windows appear")
+  runtime.partialTree, runtime.backdropDelayed = false, false
+  runtime.drain()
+  assert(runtime.otherFocus == 14 and runtime.focusedWindow == 77 and runtime.toggles == 0)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.staleDockStub = {14}, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(runtime.otherFocus == 14 and runtime.toggles == 1 and not runtime.open,
+    "open the overview when a stale Dock marker persists")
+end
+
+for _, noWindows in ipairs({false, true}) do
+  for _, dismissed in ipairs({false, true}) do
+    local runtime = newAppSwitch()
+    runtime.windowSpaces[77], runtime.windowListUnavailable = {14}, noWindows
+    runtime.rejectPressAt, runtime.readErrorsAfterRejection, runtime.dismissOnRejection = 1, 1, dismissed
+    runtime.tasks[1].callback(0, {77})
+    runtime.drain()
+    assert(not runtime.open and runtime.toggles == (dismissed and 1 or 2),
+      "dismiss an owned overview after a failed read without reopening one that already closed")
+    assert(appTrace(runtime, 210):find('result=failed reason="Space selection rejected"', 1, true))
+  end
+end
+
+for _, childReadError in ipairs({false, true}) do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.windowListUnavailable = {14}, true
+  runtime.rejectPressAt, runtime.readErrorsAfterRejection = 1, 3
+  runtime.childReadError, runtime.dismissOnRejection = childReadError, not childReadError
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(not runtime.open and runtime.toggles == (childReadError and 2 or 1),
+    "recheck inconclusive display or identifier reads before trusting the Dock marker")
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.rejectPressAt, runtime.loseControlsOnRejection = {14}, 1, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(not runtime.open and runtime.toggles == 2, "dismiss a visible owned overview when its AX controls disappear")
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.windowListUnavailable = {14}, true
+  runtime.rejectPressAt, runtime.readErrorsAfterRejection = 1, math.huge
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(not runtime.open and runtime.toggles == 2, "use a newly present Dock marker when other reads stay unavailable")
+end
+
+for _, nextInput in ipairs({"arrow", "activation"}) do
   local runtime = newAppSwitch()
   runtime.windowSpaces[77], runtime.ignoredPresses = {14}, 2
   runtime.tasks[1].callback(0, {77})
   runtime.runUntil(function() return #runtime.pressed == 1 end)
   runtime.windowSpaces[77] = {13}
+  runtime.runUntil(function() return not runtime.open end)
+  assert(appTrace(runtime, 210):find('result=cancelled reason="target window left its Space"', 1, true),
+    "release the pending request as soon as the obsolete selection is dismissed")
+  if nextInput == "arrow" then
+    assert(runtime.press("right"))
+    runtime.step()
+    assert(#runtime.posts == 6, "handle an arrow immediately after cancellation")
+  else
+    runtime.windowSpaces[78] = {23}
+    runtime.activate(211, 78)
+    runtime.runUntil(function() return #runtime.tasks == 2 end)
+    runtime.tasks[2].callback(0, {78})
+    runtime.step()
+    assert(#runtime.posts == 6, "follow the next app immediately after cancellation")
+  end
+  runtime.focus = 23
   runtime.drain()
-  assert(#runtime.pressed == 1 and runtime.otherFocus == 12 and not runtime.focusedWindow and not runtime.open,
-    "cancel the retry if the selected window moved")
+  assert(#runtime.pressed == 1 and runtime.otherFocus == 12 and not runtime.open)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.ignoredPresses = {14}, 1
+  runtime.tasks[1].callback(0, {77})
+  runtime.runUntil(function() return #runtime.pressed == 1 end)
+  runtime.windowSpaces[77], runtime.otherFocus = {13}, 14
+  runtime.runUntil(function() return not runtime.open end)
+  assert(appTrace(runtime, 210):find('result=cancelled reason="target window left its Space"', 1, true),
+    "cancel a moved window even if its old Space is now visible")
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.ignoredPresses, runtime.rejectPressAt = {14}, 1, 2
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(appTrace(runtime, 210):find('result=failed reason="Space selection rejected"', 1, true),
+    "propagate an AX error from the retry")
 end
 
 do
@@ -538,6 +678,39 @@ for _, input in ipairs({"key", "trackpad"}) do
   runtime.focus = 23
   runtime.drain()
   assert(runtime.otherFocus == 12 and runtime.pointerPosition.x == -210 and runtime.pointerPosition.y == 70)
+end
+
+do
+  local runtime = newAppSwitch(true)
+  runtime.movePointer(411, 212)
+  runtime.windowSpaces[77], runtime.ignoredPresses, runtime.pressRequiresPointer = {13}, 1, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.step()
+  assert(#runtime.posts == 6 and runtime.pointer == 12)
+  runtime.advance(0.16)
+  assert(runtime.pointer == 22 and not runtime.open, "restore the pointer before the swipe timeout")
+  runtime.runUntil(function() return runtime.open end)
+  assert(runtime.openedOn == 99, "open the remote display's overview")
+  runtime.advance(0.16)
+  assert(runtime.pointer == 22 and #runtime.pressed == 0, "restore the pointer while waiting for overview controls")
+  runtime.runUntil(function() return #runtime.pressed == 1 end)
+  runtime.advance(0.16)
+  assert(runtime.pointer == 22 and runtime.open, "restore the pointer between selection attempts")
+  runtime.drain()
+  assert(runtime.otherFocus == 13 and runtime.focusedWindow == 77 and #runtime.pressed == 2)
+  assert(runtime.pointerPosition.x == 411 and runtime.pointerPosition.y == 212)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {13}
+  runtime.tasks[1].callback(0, {77})
+  runtime.step()
+  runtime.advance(0.16)
+  runtime.movePointer(480, 240)
+  runtime.drain()
+  assert(#runtime.pointerWarps == 2 and runtime.pointerPosition.x == 480 and runtime.pointerPosition.y == 240,
+    "do not move the user's pointer again during fallback")
 end
 
 for _, interruption in ipairs({"move", "drag", "disconnect"}) do

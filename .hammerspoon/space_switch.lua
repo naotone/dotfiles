@@ -6,6 +6,7 @@ local apps = require("space_switch_apps")
 
 local M = {}
 local CHECK_INTERVAL = 0.05
+local POINTER_RELEASE_DELAY = 0.15
 local SETTLE_NS = 150 * 1000000
 local TIMEOUT_NS = 1000 * 1000000
 local DIRECTION_OFFSET = {left = -1, right = 1}
@@ -46,7 +47,7 @@ end
 local function stillAtSource(spaces, request)
   local active = activeSpace(spaces, request.display)
   if not active then return false, "active Space unavailable" end
-  if active ~= request.source then return false, "active Space changed" end
+  if active ~= request.source then return false, "active Space changed", active == request.target end
   local order = spaces.spacesForScreen(request.display)
   if not order or #order ~= request.spaceCount or order[request.sourceIndex] ~= request.source
       or order[request.targetIndex] ~= request.target then return false, "Space layout changed or is unavailable" end
@@ -58,42 +59,53 @@ local function pointerIsOnSource(hs, request)
   return pointerScreen and hs.spaces.activeSpaceOnScreen(pointerScreen) == request.source
 end
 
+local function restorePointer(request)
+  if request and request.restorePointer then
+    local restore = request.restorePointer
+    request.restorePointer = nil
+    pcall(restore)
+  end
+end
+
 local function routePointer(hs, request)
   local origin = hs.mouse.getCurrentScreen()
   if not origin then return false end
-  if hs.spaces.activeSpaceOnScreen(origin) == request.source then return true end
-  if next(hs.eventtap.checkMouseButtons()) then return false end
+  if origin:getUUID() == request.display or hs.spaces.activeSpaceOnScreen(origin) == request.source then return true end
+  if origin:getUUID() ~= request.pointerDisplay or next(hs.eventtap.checkMouseButtons()) then return false end
+  local position, current = request.pointerPosition, hs.mouse.absolutePosition()
+  if not position or position.x ~= current.x or position.y ~= current.y then return false end
   local screen = hs.screen.find(request.display)
   if not screen or screen:getUUID() ~= request.display then return false end
 
   -- Dock routes the swipe to the display under the pointer.
-  local originUUID, position = origin:getUUID(), hs.mouse.absolutePosition()
   local frame = screen:fullFrame()
   local parked = {x = math.floor(frame.x + frame.w / 2), y = math.floor(frame.y + frame.h / 2)}
-  request.restorePointer = function()
-    local current = hs.mouse.absolutePosition()
-    if current.x ~= parked.x or current.y ~= parked.y or next(hs.eventtap.checkMouseButtons()) then return end
-    local originalScreen = hs.screen.find(originUUID)
-    if originalScreen and originalScreen:getUUID() == originUUID
+  local function restore()
+    local point = hs.mouse.absolutePosition()
+    if point.x ~= parked.x or point.y ~= parked.y or next(hs.eventtap.checkMouseButtons()) then
+      request.pointerDisplay = nil
+      return
+    end
+    local originalScreen = hs.screen.find(request.pointerDisplay)
+    if originalScreen and originalScreen:getUUID() == request.pointerDisplay
         and hs.geometry.inside(position, originalScreen:fullFrame()) then
       hs.mouse.absolutePosition(position)
     end
   end
+  request.restorePointer = restore
+  hs.timer.doAfter(POINTER_RELEASE_DELAY, function()
+    if request.restorePointer == restore then restorePointer(request) end
+  end)
   hs.mouse.absolutePosition(parked)
   return pointerIsOnSource(hs, request)
 end
 
-local function restorePointer(request)
-  if request and request.restorePointer then
-    pcall(request.restorePointer)
-    request.restorePointer = nil
-  end
-end
-
 local function prepareGesture(hs, request, motion, machFrequency)
+  local origin = hs.mouse.getCurrentScreen()
+  request.pointerDisplay = origin and origin:getUUID()
+  request.pointerPosition = origin and hs.mouse.absolutePosition()
   local showing = missionControl.isShowing(hs)
   if showing == nil then return nil, "Mission Control visibility is unavailable" end
-  if not routePointer(hs, request) then return nil, "the pointer is on a different display" end
   if showing then return nil, "Mission Control is open" end
   if not request.direction then return nil, "the target Space is not adjacent" end
   local sourceType = hs.spaces.spaceType(request.source)
@@ -107,6 +119,7 @@ local function prepareGesture(hs, request, motion, machFrequency)
 
   local naturalScrolling = hs.settings.get("com.apple.swipescrolldirection")
   if naturalScrolling ~= nil and type(naturalScrolling) ~= "boolean" then return nil, "invalid scrolling preference" end
+  if not routePointer(hs, request) then return nil, "the pointer is on a different display" end
   local events = gesture.build(
     hs.eventtap.event, request.direction, naturalScrolling ~= false, hs.timer.absoluteTime, motion, machFrequency
   )
@@ -143,7 +156,7 @@ function M.new(hs)
 
   local function isCurrent(request, requireFocus)
     if pending ~= request then return false, "request changed" end
-    local ok, current, reason = pcall(function()
+    local ok, current, reason, atTarget = pcall(function()
       if request.app then
         local relevant, cause = request.app.isRelevant(requireFocus)
         if not relevant then return false, cause end
@@ -153,7 +166,7 @@ function M.new(hs)
       return stillAtSource(hs.spaces, request)
     end)
     if not ok then return false, tostring(current) end
-    return current, reason
+    return current, reason, atTarget
   end
 
   local function finish(request, result, reason)
@@ -209,22 +222,26 @@ function M.new(hs)
     request.route, request.fallbackReason = "mission_control", reason
     if request.swipeStartedAt then request.swipeFinishedAt = hs.timer.absoluteTime() end
     if not request.app then hs.printf("Space switch: Mission Control fallback (%s)", reason) end
-    local cancelledBecause
-    local ok, err = pcall(missionControl.select, hs, request, function()
-      local valid, reason = isCurrent(request)
-      if not valid then cancelledBecause = reason end
-      return valid
-    end, function(pressed, failure)
+    local function selectionState()
+      local valid, reason, atTarget = isCurrent(request)
+      if valid then return "current" end
+      if atTarget then return "atTarget" end
+      return "cancelled", reason
+    end
+    local function routeForSelection()
+      pcall(routePointer, hs, request)
+    end
+    local function selectionFinished(status, reason)
       restorePointer(request)
-      if pressed then return waitForTarget(request) end
-      if activeSpace(hs.spaces, request.display) == request.target then
+      if status == "pressed" then return waitForTarget(request) end
+      if status == "atTarget" or (status == "failed" and activeSpace(hs.spaces, request.display) == request.target) then
         request.route = request.swipeStartedAt and "swipe" or nil
         request.swipeFinishedAt = nil
         return waitForTarget(request)
       end
-      if failure then return finish(request, "failed", tostring(failure)) end
-      finish(request, "cancelled", cancelledBecause or "Mission Control closed")
-    end)
+      finish(request, status, reason)
+    end
+    local ok, err = pcall(missionControl.select, hs, request, selectionState, routeForSelection, selectionFinished)
     if not ok then finish(request, "failed", tostring(err)) end
   end
 

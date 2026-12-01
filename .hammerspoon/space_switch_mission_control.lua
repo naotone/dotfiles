@@ -1,5 +1,6 @@
 local M = {}
 local RETRY_DELAY, MAX_ATTEMPTS = 0.05, 12
+local OVERVIEW_LAYER = 19
 
 local function appElement(hs, bundleID)
   local app = hs.application.applicationsForBundleID(bundleID)[1]
@@ -11,22 +12,53 @@ local function children(element)
 end
 
 local function childWithID(elements, identifier)
+  local readError
   for _, item in ipairs(elements or {}) do
-    if item:attributeValue("AXIdentifier") == identifier then return item end
+    local value, err = item:attributeValue("AXIdentifier")
+    if value == identifier then return item end
+    readError = readError or err
   end
+  return nil, readError
 end
 
 local function hasGroup(element, identifier)
   if not element then return nil end
-  local elements, err = element:attributeValue("AXChildren")
-  if err then return nil end
-  return childWithID(elements, identifier) ~= nil
+  local ok, present = pcall(function()
+    local elements, err = element:attributeValue("AXChildren")
+    if err then return nil end
+    local group, readError = childWithID(elements, identifier)
+    if not readError then return group ~= nil end
+  end)
+  if ok then return present end
+end
+
+local function overviewWindow(hs, manager)
+  if not manager then return nil end
+  local identified, pid = pcall(manager.pid, manager)
+  if not identified or not pid then return nil end
+  local ok, windows = pcall(hs.window.list, true)
+  if not ok or type(windows) ~= "table" or not next(windows) then return nil end
+  -- macOS 27 puts the overview backdrop in WindowManager's window layer 19.
+  for _, window in ipairs(windows) do
+    if window.kCGWindowOwnerPID == pid and window.kCGWindowLayer == OVERVIEW_LAYER then return true end
+  end
+  return false
+end
+
+local function overviewShowing(hs, manager, displays, dockShowing)
+  local visible = overviewWindow(hs, manager)
+  if visible ~= nil then return visible end
+  if dockShowing ~= nil then return dockShowing end
+  return displays
 end
 
 function M.isShowing(hs)
-  local showing = hasGroup(appElement(hs, "com.apple.WindowManager"), "mc.display")
-  if showing ~= nil then return showing end
-  return hasGroup(appElement(hs, "com.apple.dock"), "mc")
+  local manager = appElement(hs, "com.apple.WindowManager")
+  local displays = hasGroup(manager, "mc.display")
+  if displays then return true end
+  local dockShowing = hasGroup(appElement(hs, "com.apple.dock"), "mc")
+  if displays == false and dockShowing == false then return false end
+  return overviewShowing(hs, manager, displays, dockShowing)
 end
 
 local function matchesDisplay(element, screen)
@@ -60,94 +92,114 @@ local function spaceButton(manager, screen, request)
   end
 end
 
-function M.select(hs, request, isCurrent, done)
+function M.select(hs, request, selectionState, routePointer, done)
   local manager = appElement(hs, "com.apple.WindowManager")
   local screen = hs.screen.find(request.display)
-  local sawDisplay = hasGroup(manager, "mc.display")
-  local dock = not sawDisplay and appElement(hs, "com.apple.dock")
-  local dockWasShowing = hasGroup(dock, "mc")
-  if not manager or not screen or screen:getUUID() ~= request.display
-      or (sawDisplay == nil and dockWasShowing == nil) then
-    return done(false, "Mission Control is unavailable")
+  if not manager or not screen or screen:getUUID() ~= request.display then
+    return done("failed", "Mission Control is unavailable")
   end
 
+  local dock = appElement(hs, "com.apple.dock")
+  local sawDisplay, dockWasShowing
   local openedHere = false
   local openDelay = hs.spaces.MCwaitTime or 0.3
-  local function finish(success, reason)
-    if openedHere then
-      pcall(function()
-        -- Dock can expose its stub before WindowManager publishes the first display.
-        local showing = hasGroup(manager, "mc.display")
-        if showing or (not sawDisplay and dockWasShowing == false and hasGroup(dock, "mc")) then
-          hs.spaces.toggleMissionControl()
-        end
-      end)
+  local function finish(status, reason, remaining)
+    if not openedHere then return done(status, reason) end
+    local controls = hasGroup(manager, "mc.display")
+    local showing = controls
+    if not controls then
+      showing = overviewWindow(hs, manager)
+      remaining = remaining or MAX_ATTEMPTS
+      if showing == nil and controls == nil and remaining > 0 then
+        return hs.timer.doAfter(RETRY_DELAY, function() finish(status, reason, remaining - 1) end)
+      end
+      if showing == nil and (controls == nil or not sawDisplay) and dockWasShowing == false then
+        showing = hasGroup(dock, "mc")
+      end
     end
-    done(success, reason)
+    if showing then
+      local ok, err = pcall(hs.spaces.toggleMissionControl)
+      if not ok then return done("failed", tostring(err)) end
+    end
+    done(status, reason)
   end
 
   local function pressTarget()
     local button = spaceButton(manager, screen, request)
     if not button then return "wait" end
-    if not isCurrent() then return "cancel" end
+    local state, reason = selectionState()
+    if state ~= "current" then return state, reason end
+    routePointer()
     local pressed, err = button:performAction("AXPress")
     if pressed then return "pressed" end
     return "failed", err or "Mission Control rejected the Space selection"
   end
 
   local function waitForDismissal(remaining, canRetry)
-    local ok, showing = pcall(hasGroup, manager, "mc.display")
-    if ok and showing == false then return done(true) end
+    local state, reason = selectionState()
+    if state == "cancelled" then return finish(state, reason) end
+    local showing = hasGroup(manager, "mc.display")
+    if showing == false then return done("pressed") end
     if remaining > 0 then
       return hs.timer.doAfter(RETRY_DELAY, function() waitForDismissal(remaining - 1, canRetry) end)
     end
-    if canRetry and ok and showing then
-      local checked, status = pcall(pressTarget)
-      if checked and status == "pressed" then return waitForDismissal(MAX_ATTEMPTS, false) end
+    if canRetry and state == "current" and showing then
+      local ok, status, reason = pcall(pressTarget)
+      if not ok then return finish("failed", status) end
+      if status == "cancelled" or status == "failed" then return finish(status, reason) end
+      if status == "pressed" then return waitForDismissal(MAX_ATTEMPTS, false) end
     end
-    finish(true)
+    finish("pressed")
   end
 
   local attempts = 0
   local function selectWhenReady()
     local ok, status, reason = pcall(function()
-      if not isCurrent() then return "cancel" end
+      local state, reason = selectionState()
+      if state ~= "current" then return state, reason end
       local showing = hasGroup(manager, "mc.display")
-      if showing == false and sawDisplay then return "cancel" end
-      if not showing and not sawDisplay and not openedHere then
-        dockWasShowing = hasGroup(dock, "mc")
-        if showing == nil and dockWasShowing ~= false then return "wait" end
-        hs.spaces.toggleMissionControl()
-        openedHere = true
-        return "opened"
-      end
+      if showing == false and sawDisplay then return "cancelled", "Mission Control closed" end
       if not showing then return "wait" end
       sawDisplay = true
 
       return pressTarget()
     end)
     if not ok then
-      finish(false, status)
-    elseif status == "opened" then
-      hs.timer.doAfter(openDelay, selectWhenReady)
+      finish("failed", status)
     elseif status == "wait" then
       attempts = attempts + 1
-      if attempts >= MAX_ATTEMPTS then return finish(false, "Mission Control did not expose the expected Spaces") end
+      if attempts >= MAX_ATTEMPTS then return finish("failed", "Mission Control did not expose the expected Spaces") end
       hs.timer.doAfter(RETRY_DELAY, selectWhenReady)
     elseif status == "pressed" and openedHere then
       -- AXPress can be accepted while the overview remains on screen.
       waitForDismissal(MAX_ATTEMPTS, true)
     else
-      finish(status == "pressed", reason)
+      finish(status, reason)
     end
   end
 
-  if not sawDisplay and dockWasShowing then
-    -- An overview may already be opening, before its display controls exist.
+  local function begin(remaining)
+    local state, reason = selectionState()
+    if state ~= "current" then return finish(state, reason) end
+    sawDisplay = hasGroup(manager, "mc.display")
+    if sawDisplay then return selectWhenReady() end
+    dockWasShowing = hasGroup(dock, "mc")
+    local showing = overviewShowing(hs, manager, sawDisplay, dockWasShowing)
+    if showing == nil then return finish("failed", "Mission Control visibility is unavailable") end
+    if not showing then
+      -- Dock can report an opening overview before its windows or controls appear.
+      if dockWasShowing and remaining > 0 then
+        local delay = remaining == MAX_ATTEMPTS and openDelay or RETRY_DELAY
+        return hs.timer.doAfter(delay, function() begin(remaining - 1) end)
+      end
+      routePointer()
+      local ok, err = pcall(hs.spaces.toggleMissionControl)
+      if not ok then return finish("failed", tostring(err)) end
+      openedHere = true
+    end
     hs.timer.doAfter(openDelay, selectWhenReady)
-  else
-    selectWhenReady()
   end
+  begin(MAX_ATTEMPTS)
 end
 
 return M
