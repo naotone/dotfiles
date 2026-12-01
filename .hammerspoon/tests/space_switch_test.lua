@@ -11,7 +11,7 @@ local function node(identifier, children, attributes)
   }
 end
 
-local function newRuntime(version)
+local function newRuntime(version, minor)
   local runtime = {
     focus = 22, pointer = 22, order = {21, 22, 23}, posts = {}, pressed = {},
     clock = 0, timers = {}, toggles = 0, logs = {}, decodeCount = 0,
@@ -68,6 +68,9 @@ local function newRuntime(version)
   function dock:attributeValue(key)
     assert(key == "AXChildren")
     if not runtime.open and runtime.noDockChildren then return nil end
+    if version == 26 and dockShowsOverview() then
+      return {node("mc", {makeDisplay(screen, runtime.order)})}
+    end
     return dockShowsOverview() and {node("mc")} or {}
   end
   local windowManager = {}
@@ -174,7 +177,7 @@ local function newRuntime(version)
       end
       return "", true
     end,
-    host = {operatingSystemVersion = function() return {major = version or 27} end},
+    host = {operatingSystemVersion = function() return {major = version or 27, minor = minor or 0} end},
     settings = {get = function(key)
       if key:match("^dotfiles%.spaceSwitchApp") then return runtime.appSettings[key] end
       if key == "dotfiles.spaceSwitchVelocity" then return runtime.savedVelocity end
@@ -1246,7 +1249,52 @@ do
   assert(#runtime.timers == 0)
   runtime.focus = nil
   assert(not runtime.press("right"))
-  assert(not newRuntime(26).handle)
+  assert(not newRuntime(26, 5).handle)
+end
+
+do
+  local runtime = newRuntime(26, 6)
+  local function menu() return runtime.speedItems(function() end) end
+  assert(findItem(menu(), "Instant").checked)
+  assert(findItem(menu(), "Swipe Progress").menu[1].title == "Default (0.0001)")
+  findItem(menu(), "Fast").fn()
+  runtime.noMachFrequency = true
+  runtime.reload()
+  assert(runtime.press())
+  runtime.step()
+  assert(#runtime.posts == 3, "macOS 26 posts one Dock event per phase")
+  for index, event in ipairs(runtime.posts) do
+    local data = event:asData()
+    assert(string.unpack(">I4", data, 9) == 30)
+    assert(string.unpack(">I4", data, 33) == 2 ^ (index - 1))
+    assert(math.abs(string.unpack(">f", data, 41) - 0.0001) < 0.000001)
+    assert(string.unpack(">f", data, 57) == 80)
+    assert(string.unpack(">f", data, 65) == 80)
+    assert(#data == 68, "macOS 26 events omit the IOHID payload")
+  end
+  runtime.focus = 23
+  runtime.drain()
+end
+
+do
+  local runtime = newRuntime(26, 7)
+  runtime.noWindowManager, runtime.empty = true, 23
+  assert(runtime.press())
+  runtime.drain()
+  assert(runtime.pressed[1] == 23 and not runtime.open and #runtime.posts == 0)
+end
+
+do
+  local runtime = newRuntime(26, 7)
+  findItem(runtime.speedItems(function() end), "Trackpad Swipes").fn()
+  assert(runtime.swipe(1, 0))
+  assert(runtime.swipe(2, -0.5))
+  local swallow, _, replacements = runtime.swipe(4, -0.5)
+  assert(swallow and not replacements, "macOS 26 consumes the physical end")
+  runtime.step()
+  assert(string.unpack(">f", runtime.posts[1]:asData(), 41) < 0)
+  runtime.focus = 21
+  runtime.drain()
 end
 
 for _, condition in ipairs({"empty", "badFormat", "failDecodeAt", "movePointerAt", "open"}) do

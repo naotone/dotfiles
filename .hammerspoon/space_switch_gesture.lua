@@ -155,7 +155,35 @@ function M.neutralEnd(eventAPI, event)
   return replacement
 end
 
-function M.build(eventAPI, direction, naturalScrolling, absoluteTime, motion, machFrequency)
+local function newDockEvent(eventAPI, phase)
+  local dock = eventAPI.newEvent()
+  dock:setProperty(EVENT_TYPE_FIELD, DOCK_CONTROL_EVENT)
+  dock:setProperty(GESTURE_TYPE_FIELD, DOCK_SWIPE)
+  dock:setProperty(MOTION_FIELD, HORIZONTAL)
+  dock:setProperty(PHASE_FIELD, phase)
+  return dock
+end
+
+local function buildLegacy(eventAPI, direction, motion)
+  local sign = direction == "right" and 1 or -1
+  local fields = {
+    [0xc000 | PROGRESS_FIELD] = sign * motion.progress,
+    [0xc000 | VELOCITY_X_FIELD] = sign * motion.velocity,
+    [0xc000 | VELOCITY_Y_FIELD] = sign * motion.velocity,
+  }
+  local events = {}
+  for _, phase in ipairs(PHASES) do
+    local data = writeSwipeFields(newDockEvent(eventAPI, phase):asData(), fields)
+    local event = data and eventAPI.newEventFromData(data)
+    if not event then return nil end
+    event:setProperty(SOURCE_USER_DATA_FIELD, SWIPE_EVENT_TAG)
+    events[#events + 1] = event
+  end
+  return events
+end
+
+function M.build(eventAPI, direction, naturalScrolling, absoluteTime, motion, machFrequency, legacySwipe)
+  if legacySwipe then return buildLegacy(eventAPI, direction, motion) end
   if not machFrequency then return nil end
   local sign = direction == "right" and -1 or 1
   if not naturalScrolling then sign = -sign end
@@ -165,11 +193,7 @@ function M.build(eventAPI, direction, naturalScrolling, absoluteTime, motion, ma
   local events = {}
   for _, phase in ipairs(PHASES) do
     local velocity = phase == PHASE_ENDED and flingVelocity or 0
-    local dock = eventAPI.newEvent()
-    dock:setProperty(EVENT_TYPE_FIELD, DOCK_CONTROL_EVENT)
-    dock:setProperty(GESTURE_TYPE_FIELD, DOCK_SWIPE)
-    dock:setProperty(MOTION_FIELD, HORIZONTAL)
-    dock:setProperty(PHASE_FIELD, phase)
+    local dock = newDockEvent(eventAPI, phase)
     -- Standalone macOS 27 swipes need the same fields as a physical gesture.
     dock:setProperty(PHASE_ALIAS_FIELD, phase)
     dock:setProperty(ZOOM_DELTA_Y_FIELD, 3)

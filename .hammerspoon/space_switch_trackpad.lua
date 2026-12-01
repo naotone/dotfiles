@@ -4,7 +4,7 @@ local M = {}
 local BEGAN, CHANGED, ENDED, CANCELLED = 1, 2, 4, 8
 local TRACKPAD_SETTING = "dotfiles.spaceSwitchTrackpad"
 
-function M.new(hs, canCapture, requestDirection)
+function M.new(hs, canCapture, requestDirection, legacySwipe)
   local enabled = false
   local tap
   local tracking = false
@@ -31,14 +31,17 @@ function M.new(hs, canCapture, requestDirection)
     elseif phase == ENDED then
       local amount = progress or gesture.swipeAmount(event, true)
       tracking, progress = false, nil
-      -- Let the physical end close Dock's gesture without committing a second move.
-      local terminal = gesture.neutralEnd(hs.eventtap.event, event)
-      if not terminal then return false end
+      local terminal
+      if not legacySwipe then
+        -- Let the physical end close Dock's gesture without committing a second move.
+        terminal = gesture.neutralEnd(hs.eventtap.event, event)
+        if not terminal then return false end
+      end
       if enabled and amount and amount ~= 0 then
         local direction = amount > 0 and "right" or "left"
         if not requestDirection(direction) then return false end
       end
-      return true, {terminal}
+      return true, terminal and {terminal}
     elseif phase == CANCELLED then
       tracking, progress = false, nil
     end

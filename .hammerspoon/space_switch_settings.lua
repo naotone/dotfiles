@@ -6,31 +6,37 @@ local SPEED_PRESETS = {
   {title = "Balanced", velocity = 60},
   {title = "Smooth", velocity = 40},
 }
-local FIELDS = {
-  velocity = {key = "dotfiles.spaceSwitchVelocity", default = SPEED_PRESETS[1].velocity, min = 1, max = 32767},
-  progress = {key = "dotfiles.spaceSwitchProgress", default = 0.1, min = 0.03, max = 1},
-}
+local VELOCITY = {key = "dotfiles.spaceSwitchVelocity", default = SPEED_PRESETS[1].velocity, min = 1, max = 32767}
 
 local function inRange(value, field)
   return type(value) == "number" and value >= field.min and value <= field.max
 end
 
-function M.new(hs)
+function M.new(hs, legacySwipe)
+  local fields = {
+    velocity = VELOCITY,
+    progress = {
+      key = "dotfiles.spaceSwitchProgress",
+      default = legacySwipe and 0.0001 or 0.1,
+      min = legacySwipe and 0.0001 or 0.03,
+      max = 1,
+    },
+  }
   local motion = {}
-  for name, field in pairs(FIELDS) do
+  for name, field in pairs(fields) do
     local value = hs.settings.get(field.key)
     motion[name] = inRange(value, field) and value or field.default
   end
 
   local function menuItems(refreshMenu)
     local function save(name, value)
-      hs.settings.set(FIELDS[name].key, value)
+      hs.settings.set(fields[name].key, value)
       motion[name] = value
       refreshMenu()
     end
 
     local function customItem(name, title, checked)
-      local field = FIELDS[name]
+      local field = fields[name]
       local current = tostring(motion[name])
       local range = ("Enter a number from %s to %s."):format(field.min, field.max)
       return {
@@ -63,7 +69,7 @@ function M.new(hs)
     items[#items + 1] = customItem("velocity", "Custom Velocity", not matchesPreset)
     items[#items + 1] = {title = "-"}
 
-    local defaultProgress = FIELDS.progress.default
+    local defaultProgress = fields.progress.default
     items[#items + 1] = {
       title = "Swipe Progress",
       menu = {

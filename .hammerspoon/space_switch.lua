@@ -100,11 +100,11 @@ local function routePointer(hs, request)
   return pointerIsOnSource(hs, request)
 end
 
-local function prepareGesture(hs, request, motion, machFrequency)
+local function prepareGesture(hs, request, motion, machFrequency, legacySwipe)
   local origin = hs.mouse.getCurrentScreen()
   request.pointerDisplay = origin and origin:getUUID()
   request.pointerPosition = origin and hs.mouse.absolutePosition()
-  local showing = missionControl.isShowing(hs)
+  local showing = missionControl.isShowing(hs, legacySwipe)
   if showing == nil then return nil, "Mission Control visibility is unavailable" end
   if showing then return nil, "Mission Control is open" end
   if not request.direction then return nil, "the target Space is not adjacent" end
@@ -121,23 +121,29 @@ local function prepareGesture(hs, request, motion, machFrequency)
   if naturalScrolling ~= nil and type(naturalScrolling) ~= "boolean" then return nil, "invalid scrolling preference" end
   if not routePointer(hs, request) then return nil, "the pointer is on a different display" end
   local events = gesture.build(
-    hs.eventtap.event, request.direction, naturalScrolling ~= false, hs.timer.absoluteTime, motion, machFrequency
+    hs.eventtap.event, request.direction, naturalScrolling ~= false, hs.timer.absoluteTime, motion, machFrequency,
+    legacySwipe
   )
   if not events then return nil, "could not build the synthetic swipe" end
   return events
 end
 
 function M.new(hs)
-  if hs.host.operatingSystemVersion().major ~= 27 then return nil end
+  local version = hs.host.operatingSystemVersion()
+  local legacySwipe = version.major == 26 and version.minor >= 6
+  if not legacySwipe and version.major ~= 27 then return nil end
 
-  local output, success = hs.execute("/usr/sbin/sysctl -n hw.tbfrequency 2>/dev/null")
-  local machFrequency = success and math.tointeger(tonumber(output)) or nil
-  if machFrequency and machFrequency <= 0 then machFrequency = nil end
+  local machFrequency
+  if not legacySwipe then
+    local output, success = hs.execute("/usr/sbin/sysctl -n hw.tbfrequency 2>/dev/null")
+    machFrequency = success and math.tointeger(tonumber(output)) or nil
+    if machFrequency and machFrequency <= 0 then machFrequency = nil end
+  end
 
   local captured = {}
   local pending
   local queuedDirection
-  local motion, speedMenuItems = switchSettings.new(hs)
+  local motion, speedMenuItems = switchSettings.new(hs, legacySwipe)
   local switch
   local observeAppShortcut
 
@@ -241,14 +247,16 @@ function M.new(hs)
       end
       finish(request, status, reason)
     end
-    local ok, err = pcall(missionControl.select, hs, request, selectionState, routeForSelection, selectionFinished)
+    local ok, err = pcall(
+      missionControl.select, hs, request, selectionState, routeForSelection, selectionFinished, legacySwipe
+    )
     if not ok then finish(request, "failed", tostring(err)) end
   end
 
   switch = function(request)
     local current, cause = isCurrent(request, true)
     if not current then return finish(request, "cancelled", cause) end
-    local built, events, reason = pcall(prepareGesture, hs, request, motion, machFrequency)
+    local built, events, reason = pcall(prepareGesture, hs, request, motion, machFrequency, legacySwipe)
     if not built or not events then
       return fallback(request, built and reason or tostring(events))
     end
@@ -302,10 +310,10 @@ function M.new(hs)
 
   local trackpadItem = trackpad.new(hs, function()
     local ok, canCapture = pcall(function()
-      return focusedRequest(hs.spaces) ~= nil and missionControl.isShowing(hs) == false
+      return focusedRequest(hs.spaces) ~= nil and missionControl.isShowing(hs, legacySwipe) == false
     end)
     return ok and canCapture == true
-  end, requestDirection)
+  end, requestDirection, legacySwipe)
 
   local appItem
   appItem, observeAppShortcut = apps.new(hs, function() return pending ~= nil end, function(target, app)

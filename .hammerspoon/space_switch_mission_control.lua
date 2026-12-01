@@ -52,7 +52,8 @@ local function overviewShowing(hs, manager, displays, dockShowing)
   return displays
 end
 
-function M.isShowing(hs)
+function M.isShowing(hs, legacySwipe)
+  if legacySwipe then return hasGroup(appElement(hs, "com.apple.dock"), "mc") end
   local manager = appElement(hs, "com.apple.WindowManager")
   local displays = hasGroup(manager, "mc.display")
   if displays then return true end
@@ -76,9 +77,9 @@ local function matchesDisplay(element, screen)
     and frame.w == screenFrame.w and frame.h == screenFrame.h
 end
 
-local function spaceButton(manager, screen, request)
+local function spaceButton(overview, screen, request)
   local display
-  for _, element in ipairs(children(manager) or {}) do
+  for _, element in ipairs(children(overview) or {}) do
     if element:attributeValue("AXIdentifier") == "mc.display" and matchesDisplay(element, screen) then
       if display then return nil end
       display = element
@@ -92,20 +93,25 @@ local function spaceButton(manager, screen, request)
   end
 end
 
-function M.select(hs, request, selectionState, routePointer, done)
-  local manager = appElement(hs, "com.apple.WindowManager")
+function M.select(hs, request, selectionState, routePointer, done, legacySwipe)
+  local dock = appElement(hs, "com.apple.dock")
+  local manager = not legacySwipe and appElement(hs, "com.apple.WindowManager")
   local screen = hs.screen.find(request.display)
-  if not manager or not screen or screen:getUUID() ~= request.display then
+  if not (manager or (legacySwipe and dock)) or not screen or screen:getUUID() ~= request.display then
     return done("failed", "Mission Control is unavailable")
   end
 
-  local dock = appElement(hs, "com.apple.dock")
+  local function controlsShowing()
+    if legacySwipe then return hasGroup(dock, "mc") end
+    return hasGroup(manager, "mc.display")
+  end
+
   local sawDisplay, dockWasShowing
   local openedHere = false
   local openDelay = hs.spaces.MCwaitTime or 0.3
   local function finish(status, reason, remaining)
     if not openedHere then return done(status, reason) end
-    local controls = hasGroup(manager, "mc.display")
+    local controls = controlsShowing()
     local showing = controls
     if not controls then
       showing = overviewWindow(hs, manager)
@@ -125,7 +131,9 @@ function M.select(hs, request, selectionState, routePointer, done)
   end
 
   local function pressTarget()
-    local button = spaceButton(manager, screen, request)
+    local overview = manager
+    if legacySwipe then overview = childWithID(children(dock), "mc") end
+    local button = spaceButton(overview, screen, request)
     if not button then return "wait" end
     local state, reason = selectionState()
     if state ~= "current" then return state, reason end
@@ -138,7 +146,7 @@ function M.select(hs, request, selectionState, routePointer, done)
   local function waitForDismissal(remaining, canRetry)
     local state, reason = selectionState()
     if state == "cancelled" then return finish(state, reason) end
-    local showing = hasGroup(manager, "mc.display")
+    local showing = controlsShowing()
     if showing == false then return done("pressed") end
     if remaining > 0 then
       return hs.timer.doAfter(RETRY_DELAY, function() waitForDismissal(remaining - 1, canRetry) end)
@@ -157,7 +165,7 @@ function M.select(hs, request, selectionState, routePointer, done)
     local ok, status, reason = pcall(function()
       local state, reason = selectionState()
       if state ~= "current" then return state, reason end
-      local showing = hasGroup(manager, "mc.display")
+      local showing = controlsShowing()
       if showing == false and sawDisplay then return "cancelled", "Mission Control closed" end
       if not showing then return "wait" end
       sawDisplay = true
@@ -181,7 +189,7 @@ function M.select(hs, request, selectionState, routePointer, done)
   local function begin(remaining)
     local state, reason = selectionState()
     if state ~= "current" then return finish(state, reason) end
-    sawDisplay = hasGroup(manager, "mc.display")
+    sawDisplay = controlsShowing()
     if sawDisplay then return selectWhenReady() end
     dockWasShowing = hasGroup(dock, "mc")
     local showing = overviewShowing(hs, manager, sawDisplay, dockWasShowing)
