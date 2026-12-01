@@ -58,10 +58,44 @@ local function pointerIsOnSource(hs, request)
   return pointerScreen and hs.spaces.activeSpaceOnScreen(pointerScreen) == request.source
 end
 
+local function routePointer(hs, request)
+  local origin = hs.mouse.getCurrentScreen()
+  if not origin then return false end
+  if hs.spaces.activeSpaceOnScreen(origin) == request.source then return true end
+  if next(hs.eventtap.checkMouseButtons()) then return false end
+  local screen = hs.screen.find(request.display)
+  if not screen or screen:getUUID() ~= request.display then return false end
+
+  -- Dock routes the swipe to the display under the pointer.
+  local originUUID, position = origin:getUUID(), hs.mouse.absolutePosition()
+  local frame = screen:fullFrame()
+  local parked = {x = math.floor(frame.x + frame.w / 2), y = math.floor(frame.y + frame.h / 2)}
+  request.restorePointer = function()
+    local current = hs.mouse.absolutePosition()
+    if current.x ~= parked.x or current.y ~= parked.y or next(hs.eventtap.checkMouseButtons()) then return end
+    local originalScreen = hs.screen.find(originUUID)
+    if originalScreen and originalScreen:getUUID() == originUUID
+        and hs.geometry.inside(position, originalScreen:fullFrame()) then
+      hs.mouse.absolutePosition(position)
+    end
+  end
+  hs.mouse.absolutePosition(parked)
+  return pointerIsOnSource(hs, request)
+end
+
+local function restorePointer(request)
+  if request and request.restorePointer then
+    pcall(request.restorePointer)
+    request.restorePointer = nil
+  end
+end
+
 local function prepareGesture(hs, request, motion, machFrequency)
+  local showing = missionControl.isShowing(hs)
+  if showing == nil then return nil, "Mission Control visibility is unavailable" end
+  if not routePointer(hs, request) then return nil, "the pointer is on a different display" end
+  if showing then return nil, "Mission Control is open" end
   if not request.direction then return nil, "the target Space is not adjacent" end
-  if not pointerIsOnSource(hs, request) then return nil, "the pointer is on a different display" end
-  if missionControl.isShowing(hs) ~= false then return nil, "Mission Control is open or its state is unavailable" end
   local sourceType = hs.spaces.spaceType(request.source)
   local targetType = hs.spaces.spaceType(request.target)
   if not SWIPE_SPACE_TYPES[sourceType] or not SWIPE_SPACE_TYPES[targetType] then return nil, "unsupported Space type" end
@@ -124,6 +158,7 @@ function M.new(hs)
 
   local function finish(request, result, reason)
     if pending ~= request then return end
+    restorePointer(request)
     local direction = queuedDirection
     pending, queuedDirection = nil, nil
     if request.app then
@@ -180,6 +215,7 @@ function M.new(hs)
       if not valid then cancelledBecause = reason end
       return valid
     end, function(pressed, failure)
+      restorePointer(request)
       if pressed then return waitForTarget(request) end
       if activeSpace(hs.spaces, request.display) == request.target then
         request.route = request.swipeStartedAt and "swipe" or nil
@@ -270,6 +306,12 @@ function M.new(hs)
     enqueue(request)
     return request
   end)
+
+  local previousShutdown = hs.shutdownCallback
+  hs.shutdownCallback = function()
+    restorePointer(pending)
+    if previousShutdown then previousShutdown() end
+  end
 
   return handleShortcut, function(refreshMenu)
     local items = speedMenuItems(refreshMenu)

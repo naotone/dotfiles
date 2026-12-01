@@ -16,7 +16,7 @@ local function newRuntime(version)
     focus = 22, pointer = 22, order = {21, 22, 23}, posts = {}, pressed = {},
     clock = 0, timers = {}, toggles = 0, logs = {}, decodeCount = 0,
     otherFocus = 12, appSettings = {}, tasks = {}, restarts = 0, writes = {}, windowSpaces = {},
-    windowOwners = {},
+    windowOwners = {}, pointerWarps = {},
     preferences = { ["-g"] = {}, ["com.apple.dock"] = {} },
   }
   local screen = {
@@ -24,43 +24,59 @@ local function newRuntime(version)
     getUUID = function() return "focused-display" end,
     fullFrame = function() return {x = 100, y = 0, w = 1600, h = 900} end,
   }
-  local function makeDisplay(displayID, frame, order)
+  local otherScreen = {
+    id = function() return 99 end,
+    getUUID = function() return "other-display" end,
+    fullFrame = function() return {x = -1600, y = -200, w = 1600, h = 900} end,
+  }
+  local function pointerScreen()
+    return runtime.pointer <= 14 and otherScreen or screen
+  end
+  function runtime.movePointer(x, y)
+    runtime.pointerPosition = {x = x, y = y}
+    runtime.pointer = x < 0 and runtime.otherFocus or (runtime.active or runtime.focus)
+  end
+  local function makeDisplay(display, order)
     local buttons = {}
     for index, id in ipairs(order) do
       local button = node(nil, nil, {AXRole = "AXButton"})
       function button:performAction(action)
         assert(action == "AXPress")
         table.insert(runtime.pressed, id)
-        if displayID == 99 then runtime.otherFocus = id else runtime.focus = id end
-        runtime.open = false
+        if runtime.ignoredPresses and #runtime.pressed <= runtime.ignoredPresses then return self end
+        if runtime.pressRequiresPointer and display ~= pointerScreen() then return self end
+        if display == otherScreen then runtime.otherFocus = id else runtime.focus = id end
+        if not runtime.keepOverview then runtime.open = false end
         return self
       end
       buttons[index] = button
     end
     return node("mc.display", {node("mc.spaces", {node("mc.spaces.list", buttons)})}, {
-      AXDisplayID = displayID, AXFrame = frame,
+      AXDisplayID = not runtime.frameOnly and display:id() or nil, AXFrame = display:fullFrame(),
     })
   end
   local dock = {}
+  local function dockShowsOverview()
+    return runtime.staleDockStub or (runtime.open and not runtime.missingDockStub)
+  end
   function dock:attributeValue(key)
     assert(key == "AXChildren")
     if not runtime.open and runtime.noDockChildren then return nil end
-    return runtime.open and {node("mc")} or {}
+    return dockShowsOverview() and {node("mc")} or {}
   end
   local windowManager = {}
   function windowManager:attributeValue(key)
     assert(key == "AXChildren")
+    if not runtime.open and runtime.noClosedManagerChildren then return nil, "AXErrorNoValue" end
     if not runtime.open or runtime.partialTree then return {} end
-    local displayID
-    if not runtime.frameOnly then displayID = 9 end
     return {
-      makeDisplay(99, {x = -1600, y = 0, w = 1600, h = 900}, {12, 13, 14}),
-      makeDisplay(displayID, screen:fullFrame(), runtime.thumbnailOrder or runtime.order),
+      makeDisplay(otherScreen, {12, 13, 14}),
+      makeDisplay(screen, runtime.thumbnailOrder or runtime.order),
     }
   end
 
   local function makeEvent()
-    local event = {fields = {}}
+    local event = {fields = {}, createdOn = pointerScreen():id()}
     function event:setProperty(field, value)
       self.fields[field] = value
       return self
@@ -94,6 +110,7 @@ local function newRuntime(version)
       return table.concat(bytes)
     end
     function event:post()
+      self.postedOn = pointerScreen():id()
       runtime.postCalls = (runtime.postCalls or 0) + 1
       if runtime.postCalls == runtime.failPostAt then error("simulated post failure\nwhile posting") end
       table.insert(runtime.posts, self)
@@ -203,11 +220,10 @@ local function newRuntime(version)
         assert(uuid == "focused-display")
         return runtime.order
       end,
-      activeSpaceOnScreen = function(pointer)
-        if pointer == "focused-display" then return runtime.active or runtime.focus end
-        if pointer == "other-display" then return runtime.otherFocus end
-        assert(pointer == "pointer-screen")
-        return runtime.pointer
+      activeSpaceOnScreen = function(display)
+        if display == "focused-display" or display == screen then return runtime.active or runtime.focus end
+        assert(display == "other-display" or display == otherScreen)
+        return runtime.otherFocus
       end,
       spaceType = function(id) return id == runtime.fullscreen and "fullscreen" or "user" end,
       windowsForSpace = function(id) return id == runtime.empty and {} or {42} end,
@@ -224,7 +240,20 @@ local function newRuntime(version)
         runtime.open = not runtime.open
       end,
     },
-    mouse = {getCurrentScreen = function() return "pointer-screen" end},
+    geometry = {inside = function(point, frame)
+      return point.x >= frame.x and point.x < frame.x + frame.w and point.y >= frame.y and point.y < frame.y + frame.h
+    end},
+    mouse = {
+      getCurrentScreen = pointerScreen,
+      absolutePosition = function(point)
+        if point then
+          table.insert(runtime.pointerWarps, point)
+          if not runtime.refuseWarp then runtime.movePointer(point.x, point.y) end
+        end
+        local frame = pointerScreen():fullFrame()
+        return runtime.pointerPosition or {x = frame.x + 40, y = frame.y + 75}
+      end,
+    },
     application = {
       frontmostApplication = function() return runtime.frontmost end,
       watcher = {activated = 1, new = function(callback)
@@ -247,10 +276,8 @@ local function newRuntime(version)
     end},
     axuielement = {applicationElement = function(app) return app end},
     screen = {find = function(uuid)
-      if uuid == "other-display" then return {
-        id = function() return 99 end,
-        getUUID = function() return "other-display" end,
-      } end
+      if uuid == runtime.disconnectedDisplay then return nil end
+      if uuid == "other-display" then return otherScreen end
       assert(uuid == "focused-display")
       return screen
     end},
@@ -375,6 +402,177 @@ local function assertSwipe(posts, offset, progress, velocity, timestamp)
       assert(sizeVelocity == 28 and velocityType == 9 and hidVelocity == math.modf(wireVelocity * 65536))
     end
   end
+end
+
+do
+  local runtime = newAppSwitch(true)
+  runtime.movePointer(411, 212)
+  runtime.windowSpaces[77] = {13}
+  runtime.tasks[1].callback(0, {77})
+  runtime.step()
+  assert(#runtime.posts == 6 and runtime.toggles == 0, "swipe the app's display while the pointer starts on another")
+  for _, event in ipairs(runtime.posts) do assert(event.createdOn == 99 and event.postedOn == 99) end
+  runtime.otherFocus = 13
+  runtime.drain()
+  assert(runtime.focus == 22 and runtime.focusedWindow == 77 and runtime.toggles == 0)
+  assert(#runtime.pointerWarps == 2 and runtime.pointerPosition.x == 411 and runtime.pointerPosition.y == 212)
+  assert(appTrace(runtime, 210):find("attempted=true route=swipe result=arrived", 1, true))
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {14}
+  runtime.pressRequiresPointer, runtime.missingDockStub, runtime.frameOnly = true, true, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(#runtime.posts == 0 and #runtime.pressed == 1 and runtime.otherFocus == 14,
+    "select a nonadjacent app Space on the second display")
+  assert(runtime.focus == 22 and runtime.focusedWindow == 77 and not runtime.open)
+  assert(#runtime.pointerWarps == 2 and runtime.pointer == 22)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.noClosedManagerChildren = {14}, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(runtime.otherFocus == 14 and runtime.focusedWindow == 77 and runtime.toggles == 1 and not runtime.open,
+    "open a closed overview when WindowManager has no AXChildren value until it appears")
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.ignoredPresses = {14}, 1
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(runtime.otherFocus == 14 and runtime.focus == 22 and runtime.focusedWindow == 77,
+    "recover when the first press is accepted but does not select the app's Space")
+  assert(#runtime.pressed == 2 and runtime.pressed[1] == 14 and runtime.pressed[2] == 14)
+  assert(not runtime.open and runtime.pointer == 22)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.open, runtime.pressRequiresPointer = {14}, true, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(runtime.otherFocus == 14 and runtime.focusedWindow == 77 and runtime.toggles == 0,
+    "select from an already open overview on the app's display")
+  assert(runtime.pointer == 22)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {14}
+  runtime.open, runtime.partialTree, runtime.keepOverview = true, true, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.step()
+  runtime.partialTree = false
+  runtime.drain()
+  assert(runtime.open and runtime.toggles == 0 and runtime.otherFocus == 14 and runtime.focusedWindow == 77,
+    "use an overview that is already opening without taking ownership")
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.ignoredPresses = {14}, 2
+  runtime.tasks[1].callback(0, {77})
+  runtime.runUntil(function() return #runtime.pressed == 1 end)
+  runtime.windowSpaces[77] = {13}
+  runtime.drain()
+  assert(#runtime.pressed == 1 and runtime.otherFocus == 12 and not runtime.focusedWindow and not runtime.open,
+    "cancel the retry if the selected window moved")
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77], runtime.keepOverview, runtime.staleDockStub = {14}, true, true
+  runtime.tasks[1].callback(0, {77})
+  runtime.runUntil(function() return #runtime.pressed == 1 end)
+  runtime.open = false
+  runtime.drain()
+  assert(#runtime.pressed == 1 and runtime.toggles == 1 and not runtime.open,
+    "do not reopen an overview that dismissed asynchronously")
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.staleDockStub = true
+  runtime.windowSpaces[77] = {13}
+  runtime.tasks[1].callback(0, {77})
+  runtime.step()
+  assert(#runtime.posts == 6 and runtime.toggles == 0, "a stale Dock stub must not block a swipe on the other display")
+  runtime.otherFocus = 13
+  runtime.drain()
+  assert(not runtime.open and runtime.focusedWindow == 77)
+end
+
+for _, alreadyOpen in ipairs({false, true}) do
+  for _, ignored in ipairs({false, true}) do
+    local runtime = newAppSwitch(false, 21)
+    runtime.open, runtime.ignoredPresses, runtime.keepOverview = alreadyOpen, ignored and 2 or 0, true
+    runtime.missingDockStub = true
+    runtime.tasks[1].callback(0, {77})
+    runtime.drain()
+    local expectedPresses = ignored and not alreadyOpen and 2 or 1
+    assert(#runtime.pressed == expectedPresses, "retry once only while an owned overview is still at the source")
+    assert(runtime.open == alreadyOpen, "dismiss only an owned overview that stays open after AXPress")
+    assert(runtime.toggles == (alreadyOpen and 0 or 2))
+    local expected = ignored and "failed" or "arrived"
+    assert(appTrace(runtime, 210):find("route=mission_control result=" .. expected, 1, true))
+  end
+end
+
+for _, input in ipairs({"key", "trackpad"}) do
+  local runtime = newRuntime()
+  runtime.movePointer(-210, 70)
+  if input == "key" then
+    assert(runtime.press())
+  else
+    findItem(runtime.speedItems(function() end), "Trackpad Swipes").fn()
+    assert(runtime.swipe(1) and runtime.swipe(2, 0.2) and runtime.swipe(4, 0.2, 1.0))
+  end
+  runtime.step()
+  assert(#runtime.posts == 6 and runtime.toggles == 0, "route the shortcut to the focused Space")
+  for _, event in ipairs(runtime.posts) do assert(event.createdOn == 9 and event.postedOn == 9) end
+  runtime.focus = 23
+  runtime.drain()
+  assert(runtime.otherFocus == 12 and runtime.pointerPosition.x == -210 and runtime.pointerPosition.y == 70)
+end
+
+for _, interruption in ipairs({"move", "drag", "disconnect"}) do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {13}
+  runtime.tasks[1].callback(0, {77})
+  runtime.step()
+  assert(#runtime.posts == 6 and #runtime.pointerWarps == 1)
+  if interruption == "move" then runtime.movePointer(-450, 220)
+  elseif interruption == "drag" then runtime.dragging = true
+  else runtime.disconnectedDisplay = "focused-display" end
+  runtime.otherFocus = 13
+  runtime.drain()
+  assert(#runtime.pointerWarps == 1, "skip pointer restoration after " .. interruption)
+end
+
+do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {13}
+  runtime.tasks[1].callback(0, {77})
+  runtime.step()
+  runtime.shutdown()
+  assert(#runtime.pointerWarps == 2 and runtime.pointer == 22 and not runtime.appActivated,
+    "restore the pointer and run app-follow cleanup on configuration reload")
+end
+
+for _, condition in ipairs({"dragging", "refuseWarp"}) do
+  local runtime = newAppSwitch()
+  runtime.windowSpaces[77] = {13}
+  runtime[condition] = true
+  runtime.tasks[1].callback(0, {77})
+  runtime.drain()
+  assert(#runtime.posts == 0 and runtime.pressed[1] == 13, "never swipe the original display when routing fails")
+  assert(not runtime.open and runtime.pointer == 22)
+  if condition == "dragging" then assert(#runtime.pointerWarps == 0) end
 end
 
 do
@@ -878,9 +1076,9 @@ do
   assert(not newRuntime(26).handle)
 end
 
-for _, condition in ipairs({"pointer", "empty", "badFormat", "failDecodeAt", "movePointerAt", "open"}) do
+for _, condition in ipairs({"empty", "badFormat", "failDecodeAt", "movePointerAt", "open"}) do
   local runtime = newRuntime()
-  local values = {pointer = 12, empty = 23, failDecodeAt = 3, movePointerAt = 3}
+  local values = {empty = 23, failDecodeAt = 3, movePointerAt = 3}
   runtime[condition] = values[condition] or true
   assert(runtime.press())
   runtime.drain()
@@ -901,7 +1099,7 @@ end
 
 do
   local runtime = newRuntime()
-  runtime.pointer, runtime.noWindowManager = 12, true
+  runtime.empty, runtime.noWindowManager = 23, true
   assert(runtime.press())
   runtime.drain()
   assert(#runtime.posts == 0 and #runtime.pressed == 0 and runtime.toggles == 0)
@@ -984,7 +1182,7 @@ end
 
 do
   local runtime = newRuntime()
-  runtime.pointer, runtime.partialTree = 12, true
+  runtime.empty, runtime.partialTree = 23, true
   runtime.frameOnly = true
   assert(runtime.press())
   runtime.step()
@@ -997,7 +1195,7 @@ end
 
 for _, alreadyOpen in ipairs({false, true}) do
   local runtime = newRuntime()
-  runtime.pointer, runtime.open = 12, alreadyOpen
+  runtime.empty, runtime.open = 23, alreadyOpen
   runtime.thumbnailOrder = {22, 23}
   assert(runtime.press())
   runtime.drain()
@@ -1007,7 +1205,7 @@ end
 
 do
   local runtime = newRuntime()
-  runtime.pointer = 12
+  runtime.empty = 23
   assert(runtime.press())
   runtime.step()
   runtime.order = {21, 23, 22}
