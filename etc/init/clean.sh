@@ -31,6 +31,8 @@ for f in "$DOTPATH"/*; do
     fi
 done
 
+unlink_managed_symlink "$DOTPATH/etc/git/local.conf" "$HOME/.config/git/local.conf" || exit 1
+
 echo
 echo -n "Remove DOTFILES directory? (y/N)"
 read

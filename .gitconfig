@@ -39,3 +39,5 @@
 [alias]
   lg = log --oneline --graph --decorate
   tree = log --graph --oneline --decorate
+[include]
+  path = ~/.config/git/local.conf

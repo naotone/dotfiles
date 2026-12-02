@@ -18,7 +18,7 @@ safe_symlink() {
     if [ -e "$target_path" ] && [ ! -L "$target_path" ]; then
         local backup_path="${target_path}.backup.$(date +%Y%m%d%H%M%S).$$"
         log_echo "WARN: $target_path already exists; moving to $backup_path"
-        mv "$target_path" "$backup_path"
+        mv "$target_path" "$backup_path" || return 1
     fi
 
     ln -sfnv "$source_path" "$target_path"
@@ -52,6 +52,15 @@ for f in "$DOTPATH"/*; do
         fi
     fi
 done
+
+git_signing_source="$DOTPATH/etc/git/local.conf"
+git_signing_link="$XDG_CONFIG_HOME/git/local.conf"
+if [ -f "$HOME/.ssh/id_ed25519_github_m1" ]; then
+    mkdir -p "$XDG_CONFIG_HOME/git" || exit 1
+    safe_symlink "$git_signing_source" "$git_signing_link" || exit 1
+else
+    unlink_managed_symlink "$git_signing_source" "$git_signing_link" || exit 1
+fi
 
 if is_ssh_running; then
     safe_symlink "$DOTPATH/.tmux.remote.conf" "$HOME/.tmux.conf"

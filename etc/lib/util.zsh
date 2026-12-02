@@ -2,6 +2,15 @@ if [ -z "${DOTPATH:-}" ]; then
     DOTPATH=~/.dotfiles; export DOTPATH
 fi
 
+unlink_managed_symlink() {
+    local source_path="$1"
+    local target_path="$2"
+
+    if [ -L "$target_path" ] && [ "$(readlink "$target_path")" = "$source_path" ]; then
+        unlink "$target_path"
+    fi
+}
+
 is_exists()
 {
     which "$1" >/dev/null 2>&1
