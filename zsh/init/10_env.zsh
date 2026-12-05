@@ -10,7 +10,8 @@ if [[ "$TERM" != "screen-256color" ]]; then
   export TERM="xterm-256color"
 fi
 
-if [[ -z "${SSH_CONNECTION-}" && -z "${SSH_TTY-}" ]]; then
+if [[ -z "${SSH_CONNECTION-}" && -z "${SSH_TTY-}" &&
+      ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/disable-1password-ssh-agent" ]]; then
   export SSH_AUTH_SOCK="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 fi
 
