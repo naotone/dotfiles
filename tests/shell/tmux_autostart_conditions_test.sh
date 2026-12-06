@@ -4,49 +4,40 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 
-zsh -c "
+env -i PATH="$PATH" zsh -fc '
   set -euo pipefail
 
-  source '$ROOT_DIR/zsh/init/15_tmux_autostart.zsh'
+  source "$1/zsh/init/15_tmux_autostart.zsh"
 
-  assert_skip() {
-    local label=\"\$1\"
-    shift
+  attach_status=0
+  tmux() {
+    print -r -- "$*"
+    if [[ "$1" == attach ]]; then
+      return "$attach_status"
+    fi
+  }
 
-    unset TERM_PROGRAM CODEX_SHELL __CFBundleIdentifier VSCODE_IPC_HOOK_CLI CURSOR_TRACE_ID REX_SESSION
-    eval \"\$*\"
-
-    if ! dotfiles_should_skip_tmux_autostart; then
-      echo \"FAIL: expected skip for \$label\"
+  assert_tmux_calls() {
+    local label="$1" expected="$2" actual
+    actual="$(dotfiles_maybe_autostart_tmux)"
+    if [[ "$actual" != "$expected" ]]; then
+      printf "FAIL: %s: expected %q, got %q\n" "$label" "$expected" "$actual"
       exit 1
     fi
   }
 
-  assert_continue() {
-    local label=\"\$1\"
-    shift
+  assert_tmux_calls "TERM_PROGRAM unset" ""
+  for terminal in Orca rex vscode cursor codex Apple_Terminal unknown ""; do
+    TERM_PROGRAM="$terminal" assert_tmux_calls "TERM_PROGRAM=$terminal" ""
+  done
 
-    unset TERM_PROGRAM CODEX_SHELL __CFBundleIdentifier VSCODE_IPC_HOOK_CLI CURSOR_TRACE_ID REX_SESSION
-    eval \"\$*\"
+  TERM_PROGRAM=ghostty assert_tmux_calls "Ghostty" "attach"
+  TERM_PROGRAM=ghostty TMUX=existing assert_tmux_calls "Ghostty inside tmux" ""
+  TERM_PROGRAM=ghostty SSH_CONNECTION="100.64.0.1 12345 100.64.0.2 22" \
+    assert_tmux_calls "Ghostty over Tailscale SSH" ""
 
-    if dotfiles_should_skip_tmux_autostart; then
-      echo \"FAIL: expected continue for \$label\"
-      exit 1
-    fi
-  }
+  attach_status=1
+  TERM_PROGRAM=ghostty assert_tmux_calls "Ghostty without a session" "$(printf "attach\nnew-session")"
 
-  assert_skip 'rex session' 'REX_SESSION=test-session'
-  assert_skip 'rex term program' 'TERM_PROGRAM=rex'
-  assert_skip 'vscode' 'TERM_PROGRAM=vscode'
-  assert_skip 'cursor' 'TERM_PROGRAM=cursor'
-  assert_skip 'codex term program' 'TERM_PROGRAM=codex'
-  assert_skip 'vscode env' 'VSCODE_IPC_HOOK_CLI=/tmp/vscode.sock'
-  assert_skip 'cursor env' 'CURSOR_TRACE_ID=cursor-session'
-  assert_skip 'empty term program in codex' 'TERM_PROGRAM=; CODEX_SHELL=1'
-  assert_skip 'null term program in codex bundle' 'TERM_PROGRAM=null; __CFBundleIdentifier=com.openai.codex'
-
-  assert_continue 'empty term program outside codex' 'TERM_PROGRAM='
-  assert_continue 'apple terminal' 'TERM_PROGRAM=Apple_Terminal'
-
-  echo 'PASS: tmux autostart conditions'
-"
+  print -r -- "PASS: tmux autostart conditions"
+' tmux-autostart-test "$ROOT_DIR"

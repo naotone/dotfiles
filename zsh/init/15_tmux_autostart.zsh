@@ -1,29 +1,3 @@
-dotfiles_should_skip_tmux_autostart() {
-  local term_program="${TERM_PROGRAM-}"
-
-  if [[ -n "${REX_SESSION-}" ]]; then
-    return 0
-  fi
-
-  if [[ -n "${VSCODE_IPC_HOOK_CLI-}" || -n "${CURSOR_TRACE_ID-}" ]]; then
-    return 0
-  fi
-
-  case "$term_program" in
-    vscode|cursor|codex|Codex|rex)
-      return 0
-      ;;
-  esac
-
-  if [[ -z "$term_program" || "$term_program" == "null" ]]; then
-    if [[ "${CODEX_SHELL-}" == "1" || "${__CFBundleIdentifier-}" == "com.openai.codex" ]]; then
-      return 0
-    fi
-  fi
-
-  return 1
-}
-
 dotfiles_is_tailscale_ssh_session() {
   local remote_ip
 
@@ -36,11 +10,7 @@ dotfiles_is_tailscale_ssh_session() {
 }
 
 dotfiles_maybe_autostart_tmux() {
-  if dotfiles_should_skip_tmux_autostart; then
-    return 0
-  fi
-
-  if [[ -n "${TMUX-}" ]]; then
+  if [[ "${TERM_PROGRAM-}" != "ghostty" || -n "${TMUX-}" ]]; then
     return 0
   fi
 
